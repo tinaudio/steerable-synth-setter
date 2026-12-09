@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 import pytest
+from hydra.errors import InstantiationException
 
 from synth_setter.eval import evaluate
 from tests.conftest import PATHS, PRESET_OVERRIDE, compose_cfg
@@ -56,6 +57,41 @@ def test_seeded_evaluation_is_repeatable(
         results.append(json.loads((output_dir / "metrics" / "metrics.json").read_text()))
 
     assert results[0] == results[1]
+
+
+def test_euler_sample_method_changes_the_seeded_test_metrics(
+    trained_runs: dict[str, Path], dataset_root: Path, tmp_path: Path
+) -> None:
+    results = {}
+    for method in ("rk4", "euler"):
+        output_dir = tmp_path / method
+        output_dir.mkdir()
+        evaluate(
+            _eval_cfg(
+                "sketch",
+                trained_runs["sketch"],
+                dataset_root,
+                output_dir,
+                "seed=7",
+                f"model.sample_method={method}",
+            )
+        )
+        metrics = json.loads((output_dir / "metrics" / "metrics.json").read_text())
+        results[method] = metrics["test/param_mse"]
+
+    assert all(math.isfinite(value) for value in results.values())
+    assert results["euler"] != results["rk4"]
+
+
+def test_unknown_sample_method_is_rejected_before_sampling(
+    trained_runs: dict[str, Path], dataset_root: Path, tmp_path: Path
+) -> None:
+    cfg = _eval_cfg(
+        "baseline", trained_runs["baseline"], dataset_root, tmp_path, "model.sample_method=heun"
+    )
+
+    with pytest.raises(InstantiationException, match="sample_method must be one of"):
+        evaluate(cfg)
 
 
 @pytest.mark.requires_surgepy

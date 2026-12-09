@@ -3,7 +3,8 @@
 Training regresses the straight-line velocity ``x1 - x0`` between Gaussian noise ``x0`` and the
 target parameter vector ``x1`` at a uniformly sampled time, conditioned on the encoded mel and,
 on the sketch paths, on sketch control tokens. Inference integrates the learnt field from noise
-with RK4 under classifier-free guidance: two branches without a sketch, three with one.
+with RK4 (or Euler, ``sample_method``) under classifier-free guidance: two branches without a
+sketch, three with one.
 
 The three experiments differ only in ``sketch_controls``:
 
@@ -120,6 +121,7 @@ class TrainStepOutputs:
 
 
 type _TimeField = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+type SampleMethod = Literal["rk4", "euler"]
 
 
 @jaxtyped(typechecker=beartype)
@@ -276,32 +278,68 @@ def rk4_step(
 
 
 @jaxtyped(typechecker=beartype)
+def euler_step(
+    f: _TimeField,
+    x: Float[torch.Tensor, "batch params"],
+    t: Float[torch.Tensor, "batch 1"],
+    dt: float | Float[torch.Tensor, "batch 1"],
+) -> Float[torch.Tensor, "batch params"]:
+    """Advance a two-argument time field by one explicit Euler step.
+
+    :param f: Time field accepting only parameter state and time.
+    :param x: Current parameter state.
+    :param t: Current flow time.
+    :param dt: Integration step in warped time.
+    :returns: Parameter state after one Euler step.
+    """
+    return x + dt * f(x, t)
+
+
+# One field evaluation per step for euler, four for rk4.
+_STEPPERS: Final = {"rk4": rk4_step, "euler": euler_step}
+
+
+@jaxtyped(typechecker=beartype)
+def _require_sample_method(value: object) -> None:
+    """Reject an unknown integrator at construction, not at the first validation.
+
+    :param value: Composed ``sample_method``.
+    :raises ValueError: ``value`` names no integrator.
+    """
+    if value not in _STEPPERS:
+        raise ValueError(f"sample_method must be one of {sorted(_STEPPERS)}, got {value!r}")
+
+
+@jaxtyped(typechecker=beartype)
 def integrate_flow(
     velocity: _TimeField,
     noise: Float[torch.Tensor, "batch params"],
     steps: int,
+    method: SampleMethod = "rk4",
 ) -> Float[torch.Tensor, "batch params"]:
     """Integrate a velocity field from noise at t=0 to a sample at t=1.
 
     :param velocity: Two-argument time field over parameter state and time.
     :param noise: Initial state shaped ``(batch, params)``.
-    :param steps: Number of equal RK4 steps.
+    :param steps: Number of equal integration steps.
+    :param method: Integrator applied at every step.
     :returns: Terminal parameter state.
     """
+    step = _STEPPERS[method]
     t = torch.zeros(noise.shape[0], 1, device=noise.device)
     dt = 1.0 / steps
     sample = noise
 
     for _ in range(steps):
         next_t = t + dt
-        sample = rk4_step(velocity, sample, t, next_t - t)
+        sample = step(velocity, sample, t, next_t - t)
         t = next_t
 
     return sample
 
 
 class VSTFlowMatchingModule(LightningModule):
-    """Flow-matching LightningModule for VST parameter prediction (CFG + RK4 sampling)."""
+    """Flow-matching LightningModule for VST parameter prediction (CFG + ODE sampling)."""
 
     def __init__(
         self,
@@ -313,6 +351,7 @@ class VSTFlowMatchingModule(LightningModule):
         *,
         num_params: int,
         sketch_controls: SketchControls = None,
+        sample_method: SampleMethod = "rk4",
         sketch_dropout_rate: float = 0.1,
         all_conditioning_dropout_rate: float = 0.1,
         cfg_dropout_rate: float = 0.1,
@@ -334,6 +373,8 @@ class VSTFlowMatchingModule(LightningModule):
         :param num_params: Parameter-vector width the field operates on.
         :param sketch_controls: Optional sketch-control spec enabling control-token
             injection into the vector field.
+        :param sample_method: Integrator for validation, test and prediction sampling;
+            the ``*_sample_steps`` counts are its steps.
         :param sketch_dropout_rate: Independent per-sketch-group drop probability.
         :param all_conditioning_dropout_rate: Probability of dropping content and
             every sketch group in one global event.
@@ -369,6 +410,7 @@ class VSTFlowMatchingModule(LightningModule):
         self.save_hyperparameters(ignore=["encoder"], logger=False)
         # load_from_checkpoint rebuilds the encoder from hyperparameters.
         self.hparams["encoder"] = encoder
+        _require_sample_method(sample_method)
 
         self.encoder = encoder
         self.vector_field = vector_field
@@ -638,7 +680,7 @@ class VSTFlowMatchingModule(LightningModule):
 
         :param mel: Normalised mel spectrogram.
         :param noise: Initial state shaped ``(batch, num_params)``.
-        :param steps: RK4 steps.
+        :param steps: Integration steps.
         :param cfg_strength: Content guidance scale.
         :param sketch_cfg_strength: Sketch guidance scale.
         :param control_tokens: Both control-token branches, or ``None`` without a sketch.
@@ -651,7 +693,7 @@ class VSTFlowMatchingModule(LightningModule):
             sketch_cfg_strength=sketch_cfg_strength,
             control_tokens=control_tokens,
         )
-        return integrate_flow(guided_velocity, noise, steps)
+        return integrate_flow(guided_velocity, noise, steps, self.hparams.sample_method)
 
     @torch.inference_mode()
     @jaxtyped(typechecker=beartype)
@@ -799,7 +841,7 @@ class VSTFlowMatchingModule(LightningModule):
 
         :param stage: ``"val"`` or ``"test"``; the metric namespace.
         :param batch: Held-out batch.
-        :param steps: RK4 integration steps.
+        :param steps: Integration steps.
         :param cfg_strength: Content guidance scale.
         :param sketch_cfg_strength: Sketch guidance scale.
         :returns: ``param_mse`` and the sampled ``preds``, which the audio probe reads.

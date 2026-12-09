@@ -111,6 +111,8 @@ model:
   test_sample_steps: 200
   test_cfg_strength: 2.0
   test_sketch_cfg_strength: ${model.test_cfg_strength}
+  # rk4 | euler. A step costs four field evaluations with rk4, one with euler.
+  sample_method: rk4
 
   compile: true
 

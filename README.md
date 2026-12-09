@@ -18,7 +18,7 @@ They differ in nothing else. `tests/test_config.py` pins that claim.
 | # | File | What it holds |
 | - | ---- | ------------- |
 | 1 | `src/synth_setter/configs/train.yaml` + `configs/experiment/*.yaml` | Every hyperparameter in one place; the three experiments as three short diffs |
-| 2 | `src/synth_setter/model.py` | The LightningModule: flow-matching objective, CFG dropout, two- and three-branch guidance, RK4 sampler, validation/test/predict |
+| 2 | `src/synth_setter/model.py` | The LightningModule: flow-matching objective, CFG dropout, two- and three-branch guidance, RK4 or Euler sampler, validation/test/predict |
 | 3 | `src/synth_setter/networks.py` | AST encoder, DiT vector field, learnt parameter-to-token projection, sketch control tokens |
 | 4 | `src/synth_setter/data.py` | The batch contract: Lance read, mel normalisation, sketch stacking, the mel-derived fourth group, noise draw, minibatch OT coupling |
 | 5 | `src/synth_setter/sketch.py` | What a sketch is: the 386- and 514-channel layouts and the validated spec |
@@ -108,6 +108,10 @@ Pass the same `experiment=` the checkpoint was trained with. Every mode writes
 `audio/sample_<i>/{pred.wav,target.wav,params.csv}` when rendering. Targets are always
 re-rendered from their parameters, so both sides of an audio comparison come from the
 same engine. Evaluation is unseeded unless you pass `seed=<int>`.
+
+Sampling integrates with RK4 by default. `model.sample_method=euler` switches validation,
+test and prediction to explicit Euler, which costs one field evaluation per step where RK4
+costs four; it applies to training-time validation and to evaluating an existing checkpoint.
 
 Run training and evaluation from the repository root: `render.plugin_state_path` names
 `presets/surge-simple.fxp` relative to the working directory.

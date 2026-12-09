@@ -72,4 +72,5 @@ def test_production_recipe_is_pinned(tmp_path: Path) -> None:
     assert cfg["trainer.val_check_interval"] == 10_000
     assert cfg["trainer.limit_val_batches"] == 20
     assert cfg["model.compile"] is True
+    assert cfg["model.sample_method"] == "rk4"
     assert cfg["model.encoder.n_conditioning_outputs"] == cfg["model.vector_field.num_layers"]
