@@ -74,6 +74,56 @@ stats.npz                            # mel `mean` and `std`
 `SYNTH_SETTER_DATASET_ROOT=/path/to/dataset uv run pytest tests/test_real_dataset.py`
 checks a real dataset against this layout.
 
+### Filling a dataset that has audio only
+
+`synth-setter-fill` derives `mel_spec` and `sketch` from a dataset holding only
+`param_array` and `audio`, into a new root (the source is never written):
+
+```bash
+synth-setter-fill --source /path/to/audio-only --out /path/to/dataset
+```
+
+It commits one fragment per 10,000 source rows, validation and test first, and resumes
+from what is committed. A run can train while the train split is still filling:
+
+```bash
+synth-setter-train experiment=sketch datamodule.dataset_root=/path/to/dataset \
+    datamodule.live_train=true datamodule.persistent_workers=false \
+    +trainer.reload_dataloaders_every_n_epochs=1
+```
+
+Each epoch reopens the train split at its latest version and appends the version and row
+count to `<run dir>/live_train_epochs.jsonl`. It also logs `train rows visible: N`, so a
+fill that has died shows as a count that stopped growing. An epoch refuses to start on
+fewer than `datamodule.live_train_min_rows` rows (default 200,000).
+
+#### How close the derived columns are to the original ones
+
+Measured on the first 10,000 validation rows against the columns the existing datasets
+were built with (test rows give the same figures):
+
+| Column | Difference from the original |
+| ------ | ---------------------------- |
+| `param_array` | identical, row order preserved |
+| `sketch.centroid` | identical |
+| `sketch.loudness` | at most 2e-7 |
+| `mel_spec` | mean 0.004 dB, maximum 8.4 dB; 0.05% of cells differ by more than 0.5 dB |
+| `sketch.pitch` | 0.06% of all cells differ by more than 0.05 after the loader's 0.1 zero-binning, which is about 8% of the 0.78% of cells that are active; the strongest bin agrees on 98% of active frames |
+
+- **The mel is computed with torch on the fill device**, not with librosa. It reproduces the
+  librosa mel the datasets were built with to within 2.3e-5 dB (`tests/test_fill_e2e.py`
+  pins 1e-4), so the mel row above is the same for either implementation.
+- **Pitch is maximum-pooled** to the 32-frame grid, as the existing datasets were stored
+  (`avgmax32`). `sketch.pool_sketch_controls` averages pitch and is 25 times further from
+  the stored values.
+- **The pitch difference is unexplained.** It is the same on CPU and GPU, at any batch
+  size, with TF32 on or off; frame shifts of one to three frames, channel choice and
+  resampling before extraction all make it worse. The pitch model and its version are the
+  ones the datasets were built with.
+- **Unverified hypothesis** for both residuals: the original features were computed from
+  the audio before it was stored as float16. Against it for pitch: loudness and centroid,
+  extracted from the same audio in the same call, match to 2e-7.
+
 ## Train
 
 ```bash
@@ -84,6 +134,19 @@ synth-setter-train experiment=sketch_mel datamodule.dataset_root=/path/to/datase
 
 Outputs go to `logs/train/<experiment_name>/<run_name>-<timestamp>/`. The default logger
 is CSV; add `logger=wandb` for Weights & Biases.
+
+On a many-core host, launch with the thread pools capped. Every data-loader worker
+otherwise starts a Lance pool and a BLAS pool sized to the core count (about 260 threads
+per worker on 128 cores, about 45 with the cap), nearly all of them idle:
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+TOKIO_WORKER_THREADS=8 LANCE_IO_THREADS=8 LANCE_CPU_THREADS=8 \
+    synth-setter-train experiment=sketch datamodule.dataset_root=/path/to/dataset
+```
+
+`TOKIO_WORKER_THREADS` is the one that sizes Lance's background pool (pylance 9.0.0);
+`LANCE_IO_THREADS` alone leaves it at the core count. Training speed was unchanged.
 
 After each validation the **audio probe** renders five validation predictions and their
 targets with SurgePy on a background thread and logs audio similarity and, on the sketch

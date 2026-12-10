@@ -28,6 +28,8 @@ Two things happen in the loader that a reader would otherwise look for in the mo
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -61,7 +63,10 @@ from synth_setter.sketch import (
     sketch_control_layout,
 )
 
+log = logging.getLogger(__name__)
+
 _SEED_BOUND = torch.iinfo(torch.int64).max
+_LIVE_TRAIN_RECORD = "live_train_epochs.jsonl"
 _SHARD_SUFFIX = ".lance"
 
 type ModelBatch = dict[str, torch.Tensor | None]
@@ -123,13 +128,16 @@ class LanceMapDataset(SafeLanceDataset):
     Arrow-to-tensor conversion that keeps schema tensor shapes and dtypes.
     """
 
-    def __init__(self, uri: str | Path, *, columns: Sequence[str]) -> None:
+    def __init__(
+        self, uri: str | Path, *, columns: Sequence[str], version: int | None = None
+    ) -> None:
         """Open the dataset lazily for map-style access.
 
         :param uri: Dataset directory.
         :param columns: Columns each item carries.
+        :param version: Dataset version every process reads; ``None`` reads the latest.
         """
-        super().__init__(str(uri), dataset_options={})
+        super().__init__(str(uri), dataset_options={} if version is None else {"version": version})
         self._columns = list(columns)
         self._opening_pid: int | None = None
 
@@ -554,6 +562,8 @@ class LanceVSTDataModule(LightningDataModule):
         pin_memory: bool = True,
         persistent_workers: bool = False,
         prefetch_factor: int | None = None,
+        live_train: bool = False,
+        live_train_min_rows: int = 200_000,
     ) -> None:
         """Store loader configuration; nothing is opened until :meth:`setup`.
 
@@ -569,8 +579,20 @@ class LanceVSTDataModule(LightningDataModule):
         :param persistent_workers: Whether positive worker counts persist between iterators.
         :param prefetch_factor: Batches prefetched per worker; ``None`` keeps PyTorch's
             default, and in-process loading ignores it.
+        :param live_train: Reopen the train split at its latest version on every
+            :meth:`train_dataloader` call, for a dataset ``synth-setter-fill`` is still
+            committing to. Needs ``trainer.reload_dataloaders_every_n_epochs=1``.
+        :param live_train_min_rows: Fewest train rows a live epoch may start on. A run that
+            starts on one 10,000-row shard re-reads it for whole epochs; the default is a
+            tenth of the 2M-row dataset.
+        :raises ValueError: ``live_train`` is combined with ``persistent_workers``, whose
+            workers would keep reading the version they first opened.
         """
         super().__init__()
+        if live_train and persistent_workers:
+            raise ValueError("live_train requires persistent_workers=false")
+        self.live_train = live_train
+        self.live_train_min_rows = live_train_min_rows
         self.dataset_root = Path(dataset_root)
         self.batch_size = batch_size
         self.ot = ot
@@ -671,7 +693,37 @@ class LanceVSTDataModule(LightningDataModule):
 
         :returns: Sample-indexed training dataloader.
         """
+        if self.live_train:
+            self._reopen_live_train()
         return self._dataloader("train", shuffle=True, drop_last=True)
+
+    def _reopen_live_train(self) -> None:
+        """Pin the train split to its latest committed version and record what was read.
+
+        :raises ValueError: The split holds fewer than ``live_train_min_rows`` rows.
+        """
+        uri = self.dataset_root / f"train{_SHARD_SUFFIX}"
+        # Pinned, so workers spawned mid-epoch cannot see rows the sampler did not index.
+        version = lance.dataset(str(uri)).version
+        dataset = LanceMapDataset(uri, columns=self._columns(read_audio=False), version=version)
+        if len(dataset) < self.live_train_min_rows:
+            raise ValueError(
+                f"{uri} holds {len(dataset)} rows, fewer than live_train_min_rows="
+                f"{self.live_train_min_rows}; wait for the fill or lower the floor"
+            )
+        self._datasets["train"] = dataset
+        trainer = self.trainer
+        record = {
+            "epoch": trainer.current_epoch if trainer is not None else None,
+            "step": trainer.global_step if trainer is not None else None,
+            "version": version,
+            "rows": len(dataset),
+        }
+        # Every epoch, so a fill that has died shows as a row count that stopped growing.
+        log.info(f"train rows visible: {len(dataset)} (dataset version {version})")
+        if trainer is not None:
+            with (Path(trainer.default_root_dir) / _LIVE_TRAIN_RECORD).open("a") as handle:
+                handle.write(json.dumps(record) + "\n")
 
     def val_dataloader(self) -> DataLoader:
         """Return the ordered validation loader, retaining a ragged tail.

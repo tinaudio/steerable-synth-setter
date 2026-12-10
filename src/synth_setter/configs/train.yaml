@@ -50,6 +50,11 @@ datamodule:
   val_num_workers: 0
   persistent_workers: true
   prefetch_factor: null
+  # Train while `synth-setter-fill` is still committing: reopen the train split every
+  # epoch. Needs persistent_workers=false and +trainer.reload_dataloaders_every_n_epochs=1.
+  live_train: false
+  # A live epoch refuses to start on fewer train rows than this.
+  live_train_min_rows: 200_000
 
 model:
   _target_: synth_setter.model.VSTFlowMatchingModule

@@ -60,6 +60,7 @@ cu128 = [
 [project.scripts]
 synth-setter-train = "synth_setter.train:main"
 synth-setter-eval = "synth_setter.eval:main"
+synth-setter-fill = "synth_setter.fill:main"
 
 [dependency-groups]
 dev = [
