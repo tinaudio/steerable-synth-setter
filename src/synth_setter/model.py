@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import math
 import numbers
+import os
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import torch
 from beartype import beartype
@@ -23,15 +25,27 @@ from jaxtyping import Bool, Float, Shaped, jaxtyped
 from lightning import LightningModule
 from lightning.pytorch.utilities import grad_norm
 
+from synth_setter import networks
 from synth_setter.metrics import (
     BestSwapParamMSE,
     NumberGroupOptimalAssignmentParamMSE,
     midi_pitch_residuals,
 )
 from synth_setter.networks import SketchControlTokens
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
+from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, resolve_param_spec
 from synth_setter.sketch import SKETCH_CTRL_FIELD, SketchControls, resolve_sketch_controls
-from synth_setter.utils import install_dynamo_typecheck_bypass
+from synth_setter.utils import install_dynamo_typecheck_bypass, local_file
+
+# Checkpoints of the full synth-setter repository pickle their networks under this module
+# path; the classes are the ones in synth_setter.networks.
+_FULL_REPOSITORY_NETWORKS: Final = "synth_setter.models.components.transformer"
+sys.modules.setdefault(_FULL_REPOSITORY_NETWORKS, networks)
+# Hyperparameters of such a checkpoint that this model fixes, with the only value it supports.
+_FULL_REPOSITORY_FIXED: Final = {
+    "conditioning": "mel",
+    "warmup_steps": 0,
+    "rectified_sigma_min": 0.0,
+}
 
 _BATCH_SHAPE = "batch"
 _BATCH_ANY_SHAPE = "batch ..."
@@ -422,6 +436,40 @@ class VSTFlowMatchingModule(LightningModule):
         self.test_param_mse_number_group_optimal_assignment = NumberGroupOptimalAssignmentParamMSE(
             self._param_spec
         )
+
+    @classmethod
+    @jaxtyped(typechecker=beartype)
+    def load_from_checkpoint(  # pyright: ignore[reportIncompatibleMethodOverride]
+        cls, checkpoint_path: str | os.PathLike[str], *args: Any, **kwargs: Any
+    ) -> VSTFlowMatchingModule:
+        """Load a checkpoint named by a local path or a Hugging Face URI.
+
+        A checkpoint of the full synth-setter repository loads as is: its weights fit this
+        model, and the hyperparameters this ``__init__`` does not take are dropped.
+
+        :param checkpoint_path: Local path or ``hf://<repo_id>[@<revision>]/<file>``.
+        :param *args: Passed to ``LightningModule.load_from_checkpoint``.
+        :param **kwargs: Passed to ``LightningModule.load_from_checkpoint``.
+        :returns: The module with the checkpoint's weights and hyperparameters.
+        """
+        return super().load_from_checkpoint(local_file(checkpoint_path), *args, **kwargs)
+
+    @jaxtyped(typechecker=beartype)
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Reject a full-repository checkpoint trained with a setting this model lacks.
+
+        :param checkpoint: Checkpoint mapping about to be restored.
+        :raises ValueError: A dropped hyperparameter differs from the value this model fixes.
+        """
+        hparams = checkpoint.get("hyper_parameters", {})
+        for name, fixed in _FULL_REPOSITORY_FIXED.items():
+            if hparams.get(name, fixed) != fixed:
+                raise ValueError(
+                    f"checkpoint has {name}={hparams[name]!r}; this model has {fixed!r}"
+                )
+        spec = hparams.get("param_spec")
+        if spec is not None and resolve_param_spec(spec) is not self._param_spec:
+            raise ValueError(f"checkpoint param_spec {spec!r} is not this model's")
 
     def _sample_time(self, n: int, device: torch.device) -> torch.Tensor:
         return torch.rand(n, 1, device=device)

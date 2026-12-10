@@ -21,7 +21,7 @@ tags:
 # 0 or null skips seeding.
 seed: 3407
 train: true
-# Checkpoint to resume from.
+# Checkpoint to resume from: a local path or hf://<repo_id>[@<revision>]/<file>.
 ckpt_path: null
 float32_matmul_precision: high
 

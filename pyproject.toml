@@ -47,6 +47,7 @@ dependencies = [
   "pandas",
   "rich",
   "wandb",
+  "huggingface-hub>=2.7.0",
 ]
 
 [project.optional-dependencies]
@@ -63,18 +64,25 @@ cu128 = [
   "torch>=2.0.0",
   "torchaudio>=2.0.0",
 ]
+# synth-setter-export: torch's ONNX exporter needs both.
+export = [
+  "onnx",
+  "onnxscript",
+]
 
 [project.scripts]
 synth-setter-train = "synth_setter.train:main"
 synth-setter-eval = "synth_setter.eval:main"
 synth-setter-fill = "synth_setter.fill:main"
 synth-setter-predict = "synth_setter.predict:main"
+synth-setter-export = "synth_setter.export:main"
 
 [dependency-groups]
 dev = [
-  # Writes and runs events.onnx in the export parity test.
+  # Write and run the exported graphs in the export parity tests.
   "onnx",
   "onnxruntime",
+  "onnxscript",
   "pre-commit",
   "pyright[nodejs]==1.1.408",
   "pytest",

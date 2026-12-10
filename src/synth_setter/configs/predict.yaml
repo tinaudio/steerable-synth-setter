@@ -14,7 +14,7 @@ split: test
 param_spec: surge_simple
 # Source Lance version; null reads the latest.
 source_version: null
-# Local checkpoint.
+# Checkpoint: a local path or hf://<repo_id>[@<revision>]/<file>.
 ckpt_path: ???
 # New Lance dataset; an existing one is never overwritten.
 output_path: ???

@@ -13,7 +13,7 @@ Typical usage::
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
@@ -57,7 +57,7 @@ class PredictConfig(BaseModel):
     .. attribute :: dataset_root
        Directory holding ``<split>.lance`` and ``stats.npz``.
     .. attribute :: ckpt_path
-       Lightning checkpoint to sample from.
+       Lightning checkpoint to sample from: a local path or an ``hf://`` URI.
     .. attribute :: output_path
        Lance dataset to create; an existing one is refused.
     .. attribute :: split
@@ -181,6 +181,36 @@ def _record_batch(
     )
 
 
+def _write_dataset(output: Path, batches: Iterable[pa.RecordBatch], num_params: int) -> None:
+    """Create the prediction dataset from output rows.
+
+    :param output: Lance dataset to create.
+    :param batches: Output rows matching :func:`_schema`.
+    :param num_params: Width of every parameter column.
+    """
+    schema = _schema(num_params)
+    lance.write_dataset(
+        pa.RecordBatchReader.from_batches(schema, batches),
+        str(output),
+        schema=schema,
+        mode="create",
+        data_storage_version=_LANCE_DATA_STORAGE_VERSION,
+    )
+
+
+def write_prediction_rows(
+    output: Path, raw: np.ndarray, target: np.ndarray, spec: ParamSpec
+) -> None:
+    """Write already-sampled rows as a prediction dataset, numbered from source row 0.
+
+    :param output: Lance dataset to create.
+    :param raw: ``(rows, num_params)`` model output.
+    :param target: ``(rows, num_params)`` ground truth in model space.
+    :param spec: Spec that quantizes ``raw`` into the effective column.
+    """
+    _write_dataset(output, [_record_batch(0, raw, target, spec)], raw.shape[1])
+
+
 def _prediction_batches(
     loader: DataLoader[ModelBatch],
     model: VSTFlowMatchingModule,
@@ -297,16 +327,11 @@ def predict(config: PredictConfig) -> PredictConfig:
         if config.num_workers == 0
         else get_safe_loader(selected, num_workers=config.num_workers, **loader_options)
     )
-    schema = _schema(hparams["num_params"])
     with torch.inference_mode():
-        lance.write_dataset(
-            pa.RecordBatchReader.from_batches(
-                schema, _prediction_batches(loader, model, used, device, spec)
-            ),
-            str(output),
-            schema=schema,
-            mode="create",
-            data_storage_version=_LANCE_DATA_STORAGE_VERSION,
+        _write_dataset(
+            output,
+            _prediction_batches(loader, model, used, device, spec),
+            hparams["num_params"],
         )
     used_config_path(output).write_text(used.model_dump_json(indent=2) + "\n")
     log.info("wrote %d predictions to %s", rows, output)

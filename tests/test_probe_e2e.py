@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import lance
 import pandas as pd
 import pytest
 import torch
@@ -52,6 +53,8 @@ def test_probe_writes_renders_audio_metrics_and_sketch_adherence(
     _wait_for(probe_dir / "mismatched" / "metrics" / "sketch_adherence.json")
 
     for condition in (probe_dir, probe_dir / "mismatched"):
+        staged = lance.dataset(str(condition / "predictions" / "predictions.lance"))
+        assert staged.to_table(columns=["source_row"])["source_row"].to_pylist() == [0, 1]
         samples = sorted((condition / "audio").glob("sample_*"))
         assert len(samples) == 2
         assert all((s / name).is_file() for s in samples for name in ("pred.wav", "target.wav"))

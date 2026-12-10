@@ -23,6 +23,7 @@ from synth_setter.utils import (
     close_loggers,
     instantiate_callbacks,
     instantiate_loggers,
+    local_file,
     log_hyperparameters,
     register_resolvers,
 )
@@ -131,12 +132,13 @@ def train(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
 
     if cfg.get("train"):
         log.info("Starting training!")
+        ckpt_path = cfg.get("ckpt_path")
         try:
             with _completed_fit_survives_teardown(trainer):
                 trainer.fit(
                     model=model,
                     datamodule=datamodule,
-                    ckpt_path=cfg.get("ckpt_path"),
+                    ckpt_path=None if ckpt_path is None else local_file(ckpt_path),
                     weights_only=False,
                 )
         except SystemExit:

@@ -82,8 +82,23 @@ TOKIO_WORKER_THREADS=8 LANCE_IO_THREADS=8 LANCE_CPU_THREADS=8 \
     synth-setter-train experiment=sketch datamodule.dataset_root=/path/to/dataset
 ```
 
-After each validation the audio probe renders validation predictions with SurgePy and logs
-`val_audio/*`. Disable it with `training.val_audio_probe=false`.
+After each validation the audio probe renders validation predictions with the configured
+backend and logs `val_audio/*`. Disable it with `training.val_audio_probe=false`.
+
+## Checkpoints
+
+`ckpt_path` takes a local path or a Hugging Face URI, `hf://<repo_id>[@<revision>]/<file>`, in
+train, eval and predict alike. A URI is downloaded once into the Hugging Face cache.
+
+A checkpoint of the full synth-setter repository loads as is. The published demo's:
+
+```text
+hf://khaledtin/surge-browser-comparison@16be86f391829413923322ff9f2185a5bad4d69c/checkpoints/simple-sketch/model.ckpt
+```
+
+SHA-256 `87a0fcb20f9efbcb56fffc6e3ee6e1c8743c47013c297e33516b472543468c07`; `experiment=sketch`.
+`scripts/demo_checkpoint_e2e.py` resumes training from it on a GPU and compares its validation
+audio with the full repository's load of the same file.
 
 ## Evaluate
 
@@ -142,6 +157,36 @@ synth-setter-eval experiment=sketch_mel ckpt_path=/path/to/last.ckpt \
 The WCLAP has no file access: a patch that needs wavetables or other Surge factory content
 renders wrong, without an error. Renders are deterministic per `render.wclap.seed`.
 
+## Export
+
+`synth-setter-export` turns a checkpoint into the bundle a Sound Match host runs. Outside the
+dev group it needs the `export` extra (`uv sync --extra export`, with your torch extra).
+
+```bash
+synth-setter-export <ckpt_path> <stats_path> <output_dir> --solver euler   # or --solver rk4
+```
+
+`<ckpt_path>` is named as `ckpt_path=` is elsewhere; `<output_dir>` must not exist. `--device`
+is `auto` by default: CUDA when available, else CPU.
+
+| File | What it is |
+| --- | --- |
+| `solve.onnx` | `torch.onnx` export of `export.Solve`, a module this repository also runs in torch: mel and sketch front ends (PESTO included), the drawn-note sketch, the keep mask, guidance, and the solver as one ONNX `Loop` with `steps` as an input. Value inputs are clamped in the graph |
+| `events.onnx` | The parameter spec's event module: `state` in, CLAP event columns out |
+| `state.bin` | `presets/surge-simple.fxp` without its 60-byte header: the plugin state the events are laid over |
+| `manifest.json` | Five keys: `schemaVersion`, `graphs`, `state`, `plugin`, `inputs` |
+
+- One bundle per checkpoint and solver. `stats.npz` is the one of the checkpoint's training dataset.
+- A baseline checkpoint declares `content`, `noise`, `steps`, `content_cfg`, `use_content`. A sketch
+  checkpoint adds the sketch sound, its guidance, one `keep_<group>` flag per sketch group and the
+  drawn-note inputs.
+- The graph's front ends are float32 convolution forms of `fill.make_spectrogram` and the
+  `sketch_adherence` extraction (`torch.stft` and complex tensors do not export). Against the
+  dataset's float64 mel they differ by up to 7e-3 dB; `tests/test_export_e2e.py` holds predictions
+  to 2e-3 against `sample_batch` and to 2e-5 against the torch module.
+- `solve.onnx` has no float64: onnxruntime-web's WebGPU build has no float64 kernels. Per-node
+  exporter metadata is stripped, so its size does not depend on the torch build.
+
 ## Tests
 
 ```bash
@@ -152,6 +197,8 @@ make format     # every pre-commit hook
 
 Rendering tests skip when SurgePy is not installed. WCLAP tests skip until
 `make wclap-bridge` and `make wclap-module` have run.
+`tests/test_export_e2e.py` exports the three tiny checkpoints and compares `solve.onnx` with
+`sample_batch`.
 
 ## Caveats
 
@@ -159,8 +206,6 @@ Rendering tests skip when SurgePy is not installed. WCLAP tests skip until
 - GPU runs are bit-reproducible only with `trainer.deterministic=true`.
 - SurgePy renders are not bit-reproducible: compare distributions of audio metrics, not
   single values.
-- Checkpoints from the full repository do not load here: extract `state_dict` and load it
-  into a freshly built model.
 
 ## Licences
 

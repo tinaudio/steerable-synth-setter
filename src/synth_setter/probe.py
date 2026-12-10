@@ -1,11 +1,11 @@
 """Render a handful of validation predictions off the training loop and score how they sound.
 
-The first validation batch's leading samples are staged under
+The first validation batch's leading samples are staged as a prediction dataset under
 ``<probe_root>/step-<global_step>/``, rendered and scored in child processes, and logged as
 ``val_audio/*`` at the next validation. A probe directory holds::
 
     step-<global_step>/
-        predictions/   pred-0.pt, target-params-0.pt, sketch-targets-0.pt, sketch-meta.json
+        predictions/   predictions.lance, sketch-targets-0.pt, sketch-meta.json
         audio/         sample_<i>/{pred.wav, target.wav, params.csv, sketch.npy}
         metrics/       metrics.csv, aggregated_metrics.csv, sketch_adherence.json
         mismatched/    the same three directories for rows re-sampled under another row's
@@ -24,10 +24,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
+import lance
 import torch
 from lightning import Callback, LightningModule, Trainer
 
 from synth_setter.audio_metrics import AGGREGATED_METRICS_FILENAME, load_aggregated_metrics
+from synth_setter.params import resolve_param_spec
+from synth_setter.predict import write_prediction_rows
 from synth_setter.render import RenderConfig
 from synth_setter.sketch import SKETCH_CTRL_FIELD
 from synth_setter.sketch_adherence import (
@@ -57,6 +60,7 @@ METRICS_TIMEOUT_PER_SAMPLE_SECONDS = 30.0
 _STDERR_TAIL_CHARS = 2000
 
 MISMATCHED_DIRNAME = "mismatched"
+PREDICTIONS_DATASET = "predictions.lance"
 
 # Sketch-aware probes also log each metric under ``val_audio/<condition>/<measure>``.
 _CONDITION_NAMESPACES = {
@@ -96,10 +100,11 @@ def scaled_timeout(
     return overhead_seconds + per_sample_seconds * batches
 
 
-def render_argv(predictions_dir: Path, audio_dir: Path, settings: RenderConfig) -> list[str]:
-    """Build the command line that renders a prediction directory in a child process.
+def render_argv(predictions: Path, audio_dir: Path, settings: RenderConfig) -> list[str]:
+    """Build the command line that renders staged predictions in a child process.
 
-    :param predictions_dir: Directory of staged prediction and target-parameter tensors.
+    :param predictions: Predictions ``.lance`` dataset, or a directory of prediction and
+        target-parameter tensors.
     :param audio_dir: Destination for the per-sample audio directories.
     :param settings: Render settings forwarded to the child.
     :returns: Argv list for :func:`subprocess.run`.
@@ -108,7 +113,7 @@ def render_argv(predictions_dir: Path, audio_dir: Path, settings: RenderConfig) 
         sys.executable,
         "-m",
         RENDER_MODULE,
-        str(predictions_dir),
+        str(predictions),
         str(audio_dir),
         "--config",
         settings.model_dump_json(),
@@ -172,11 +177,29 @@ def _run_captured(argv: list[str], stage: str, timeout: float) -> None:  # noqa:
 def _staged_sample_count(probe_dir: Path) -> int:
     """Return the number of prediction rows staged in ``probe_dir``.
 
-    :param probe_dir: Probe directory holding ``predictions/pred-0.pt``.
-    :returns: Row count of the staged prediction tensor.
+    :param probe_dir: Probe directory holding ``predictions/predictions.lance``.
+    :returns: Row count of the staged prediction dataset.
     """
-    pred = torch.load(probe_dir / PREDICTIONS_DIRNAME / "pred-0.pt", weights_only=True)
-    return int(pred.shape[0])
+    return lance.dataset(str(probe_dir / PREDICTIONS_DIRNAME / PREDICTIONS_DATASET)).count_rows()
+
+
+def _stage_rows(
+    predictions_dir: Path, preds: torch.Tensor, params: torch.Tensor, param_spec: str
+) -> None:
+    """Stage sampled rows and their targets as the prediction dataset the renderer reads.
+
+    :param predictions_dir: ``predictions/`` directory of the probe being staged.
+    :param preds: Model-space predictions, one row per sample.
+    :param params: Model-space target parameters of the same rows.
+    :param param_spec: Registered name of the spec the rows are quantized with.
+    """
+    predictions_dir.mkdir(parents=True, exist_ok=True)
+    write_prediction_rows(
+        predictions_dir / PREDICTIONS_DATASET,
+        plain_cpu_tensor(preds).float().numpy(),
+        plain_cpu_tensor(params).float().numpy(),
+        resolve_param_spec(param_spec),
+    )
 
 
 def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
@@ -203,7 +226,7 @@ def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
 
     log.info("val audio probe: rendering %s samples at step %s", n_samples, step)
     _run_captured(
-        render_argv(predictions_dir, audio_dir, settings),
+        render_argv(predictions_dir / PREDICTIONS_DATASET, audio_dir, settings),
         "render",
         # Each sample renders twice: prediction and target.
         timeout=scaled_timeout(
@@ -248,8 +271,8 @@ def run_audio_probe(  # noqa: DOC502 — raised by the subprocess.run calls
 ) -> dict[str, float]:
     """Render the staged predictions, score them, and return the metrics.
 
-    :param probe_dir: Directory holding a ``predictions/`` subdir in ``PredictionWriter``
-        layout; ``audio/`` and ``metrics/`` are written beside it.
+    :param probe_dir: Directory holding a ``predictions/`` subdir with a staged prediction
+        dataset; ``audio/`` and ``metrics/`` are written beside it.
     :param step: Training ``global_step`` the predictions were staged at.
     :param settings: Render settings forwarded to the render stage.
     :param num_workers: Process-pool width of the metrics pass.
@@ -300,6 +323,7 @@ class ValAudioProbe(Callback):
         probe_root: str | Path,
         probe_fn: Callable[[Path, int], dict[str, float]],
         sample_rate: int,
+        param_spec: str,
         num_samples: int = 5,
     ) -> None:
         """Initialize the probe.
@@ -308,12 +332,14 @@ class ValAudioProbe(Callback):
         :param probe_fn: Called on a worker thread with the staged probe dir and its
             ``global_step``; returns the metrics to log, keys fully namespaced.
         :param sample_rate: Render sample rate in Hz, staged for sketch-adherence scoring.
+        :param param_spec: Registered name of the spec staged rows are quantized with.
         :param num_samples: Upper bound on samples taken from the first val batch.
         """
         super().__init__()
         self.probe_root = Path(probe_root)
         self.num_samples = num_samples
         self.sample_rate = sample_rate
+        self.param_spec = param_spec
         self._probe_fn = probe_fn
         self._pool: ThreadPoolExecutor | None = None
         self._future: Future[dict[str, float]] | None = None
@@ -329,7 +355,7 @@ class ValAudioProbe(Callback):
         batch_idx: int,
         dataloader_idx: int = 0,
     ) -> None:
-        """Stage the first val batch's leading samples in ``PredictionWriter`` layout.
+        """Stage the first val batch's leading samples as a prediction dataset.
 
         :param trainer: Supplies ``global_step`` and the rank/sanity gates.
         :param pl_module: Module whose sketch settings and sampler the staging reads.
@@ -360,14 +386,9 @@ class ValAudioProbe(Callback):
 
         probe_dir = self.probe_root / f"step-{trainer.global_step}"
         predictions_dir = probe_dir / PREDICTIONS_DIRNAME
-        predictions_dir.mkdir(parents=True, exist_ok=True)
         limit = self.num_samples
         # Validation batches carry no target audio; the target is re-rendered from its params.
-        for name, tensor in (
-            ("pred", outputs["preds"]),
-            ("target-params", params),
-        ):
-            torch.save(plain_cpu_tensor(tensor[:limit]), predictions_dir / f"{name}-0.pt")
+        _stage_rows(predictions_dir, outputs["preds"][:limit], params[:limit], self.param_spec)
         sketch = batch.get(SKETCH_CTRL_FIELD)
         if sketch is not None:
             staged = sketch[:limit]
@@ -448,9 +469,7 @@ class ValAudioProbe(Callback):
             )
             return
         predictions_dir = sub_dir / PREDICTIONS_DIRNAME
-        predictions_dir.mkdir(parents=True, exist_ok=True)
-        torch.save(plain_cpu_tensor(preds), predictions_dir / "pred-0.pt")
-        torch.save(plain_cpu_tensor(params), predictions_dir / "target-params-0.pt")
+        _stage_rows(predictions_dir, preds, params, self.param_spec)
         self._stage_sketch(predictions_dir, pl_module, sketch)
         (predictions_dir / SKETCH_SOURCES_FILENAME).write_text(json.dumps(sources))
 
@@ -538,5 +557,6 @@ def build_val_audio_probe(
         probe_root=probe_root,
         probe_fn=partial(run_audio_probe, settings=settings),
         sample_rate=settings.sample_rate,
+        param_spec=settings.param_spec,
         num_samples=num_samples,
     )

@@ -11,7 +11,7 @@ task_name: eval
 
 # test | validate | predict
 mode: test
-# Local checkpoint.
+# Checkpoint: a local path or hf://<repo_id>[@<revision>]/<file>.
 ckpt_path: ???
 # null: sampling noise differs between evaluations. Set an integer to repeat one.
 seed: null

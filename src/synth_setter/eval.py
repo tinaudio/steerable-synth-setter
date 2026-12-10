@@ -33,6 +33,7 @@ from synth_setter.utils import (
     close_loggers,
     instantiate_callbacks,
     instantiate_loggers,
+    local_file,
     log_hyperparameters,
     register_resolvers,
 )
@@ -151,7 +152,8 @@ def evaluate(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
 
     Unseeded when ``cfg.seed`` is null or 0: sampling noise then differs between runs.
 
-    :param cfg: Hydra-composed config; ``ckpt_path`` is a local Lightning checkpoint.
+    :param cfg: Hydra-composed config; ``ckpt_path`` is a Lightning checkpoint, local or
+        an ``hf://`` URI.
     :return: ``(metric_dict, object_dict)``; ``metric_dict`` values are tensors (callback
         metrics) or floats (audio metrics).
     :raises ValueError: ``cfg.mode`` is not ``test``, ``validate`` or ``predict``.
@@ -186,22 +188,21 @@ def evaluate(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
         log_hyperparameters(cfg, model, trainer)
 
     audio_metrics: dict[str, float] = {}
+    ckpt_path = local_file(cfg.ckpt_path)
     if mode == "test":
         log.info("Starting testing!")
-        trainer.test(
-            model=model, datamodule=datamodule, ckpt_path=cfg.ckpt_path, weights_only=False
-        )
+        trainer.test(model=model, datamodule=datamodule, ckpt_path=ckpt_path, weights_only=False)
     elif mode == "validate":
         log.info("Starting validating!")
         trainer.validate(
-            model=model, datamodule=datamodule, ckpt_path=cfg.ckpt_path, weights_only=False
+            model=model, datamodule=datamodule, ckpt_path=ckpt_path, weights_only=False
         )
     else:
         log.info("Starting predicting!")
         trainer.predict(
             model=model,
             dataloaders=datamodule,
-            ckpt_path=cfg.ckpt_path,
+            ckpt_path=ckpt_path,
             return_predictions=False,
             weights_only=False,
         )

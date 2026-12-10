@@ -22,6 +22,7 @@ from omegaconf import DictConfig, OmegaConf
 
 log = logging.getLogger(__name__)
 
+_HF_SCHEME: Final = "hf://"
 _JAXTYPING_FLAG: Final = "jaxtyping_disable"
 _JAXTYPING_EXPLICIT_FLAG: Final = "_synth_setter_explicit_jaxtyping_disable"
 # Top-level config keys sent to the loggers as hyperparameters.
@@ -35,6 +36,34 @@ _LOGGED_CONFIG_KEYS: Final = (
     "task_name",
     "trainer",
 )
+
+
+def local_file(path: str | os.PathLike[str]) -> str:
+    """Return a local path for a file named by a local path or a Hugging Face URI.
+
+    A URI is ``hf://<repo_id>[@<revision>]/<file>``, as ``huggingface_hub.HfFileSystem``
+    reads it; the file is downloaded into the Hugging Face hub cache once.
+
+    :param path: Local path or ``hf://`` URI.
+    :returns: ``path`` itself when local, else the cached file.
+    :raises ValueError: The URI names something other than a repository file.
+    """
+    name = os.fspath(path)
+    if not name.startswith(_HF_SCHEME):
+        return name
+    # Imported here: local paths need no network client.
+    from huggingface_hub import HfFileSystem, hf_hub_download
+    from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
+
+    resolved = HfFileSystem().resolve_path(name)
+    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
+        raise ValueError(f"{name} does not name a file in a repository")
+    return hf_hub_download(
+        resolved.repo_id,
+        resolved.path_in_repo,
+        repo_type=resolved.repo_type,
+        revision=resolved.revision,
+    )
 
 
 def register_resolvers() -> None:
