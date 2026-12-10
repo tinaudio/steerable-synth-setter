@@ -1,9 +1,7 @@
 """Derive ``mel_spec`` and ``sketch`` from stored audio into a dataset a run can train on live.
 
-The source dataset holds ``param_array`` and ``audio`` only. DataLoader workers read source
-rows and derive both columns on the configured device; the
-filler process commits one Lance fragment per shard (a fixed contiguous range of source rows), so a reader only
-ever sees whole shards. The source is opened read-only and never written.
+The source holds ``param_array`` and ``audio`` only and is never written. Each shard (a fixed
+contiguous range of source rows) commits whole, so a reader only ever sees whole shards.
 
 Typical usage::
 
@@ -59,7 +57,7 @@ _MEL_AMIN = 1e-10
 _MEL_TOP_DB = 80.0
 _STORAGE_VERSION = "2.2"
 _WORKER_RESTARTS = 3
-# Rows per derivation call: bounds each worker's GPU memory (about 11 GB at 64 rows).
+# Rows per derivation call; bounds each worker's GPU memory.
 _DERIVE_ROWS = 8
 
 type RawBatch = dict[str, torch.Tensor]
@@ -113,15 +111,15 @@ def _mel_basis(sample_rate: int) -> np.ndarray:
 def make_spectrogram(audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
     """Compute the log-mel spectrogram stored as ``mel_spec``, on the audio's device.
 
-    Reproduces ``librosa.power_to_db(librosa.feature.melspectrogram(...), ref=np.max)`` with
-    a Hamming window, as the stored datasets were built, to within 1e-4 dB.
+    Matches ``librosa.power_to_db(librosa.feature.melspectrogram(...), ref=np.max)`` with a
+    Hamming window to within 1e-4 dB.
 
     :param audio: ``(B, channels, samples)`` waveforms.
     :param sample_rate: Audio sample rate in Hz.
     :returns: ``(B, channels, MEL_N_MELS, frames)`` float32 decibels relative to each
         row's maximum over both channels, floored 80 dB below it.
     """
-    # float64: in float32 the result drifts up to 7e-3 dB from librosa.
+    # float64: float32 drifts from librosa.
     audio = audio.to(torch.float64)
     rows, channels, samples = audio.shape
     n_fft = mel_n_fft(sample_rate)
@@ -142,10 +140,9 @@ def make_spectrogram(audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
 
 
 def pool_stored_sketch(controls: torch.Tensor) -> torch.Tensor:
-    """Pool extracted controls onto the storage grid as the existing datasets were pooled.
+    """Pool extracted controls onto the storage grid: tracks averaged, pitch max-pooled.
 
-    Stored sketches average the scalar tracks and maximum-pool pitch (``avgmax32``), which
-    is not :func:`synth_setter.sketch.pool_sketch_controls`: that one averages pitch too.
+    Not :func:`synth_setter.sketch.pool_sketch_controls`, which averages pitch too.
 
     :param controls: ``(B, NUM_SKETCH_CONTROLS, frames)`` extracted controls.
     :returns: ``(B, NUM_SKETCH_CONTROLS, SKETCH_STORAGE_FRAMES)`` stored controls.

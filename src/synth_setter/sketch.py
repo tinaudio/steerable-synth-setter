@@ -1,9 +1,8 @@
 """What a sketch is: the control channels, their groups, and the configured spec.
 
-A sketch is a ``(channels, frames)`` matrix of time-varying controls extracted from audio. The
-``music`` profile stacks loudness, spectral centroid and a PESTO pitch activation block; the
-``music_mel`` profile appends a fourth group derived from the stored mel spectrogram. Each group
-gets its own projection and its own dropout draw in the model.
+A sketch is a ``(channels, frames)`` matrix of time-varying controls extracted from audio:
+loudness, spectral centroid and a pitch activation block (``music``), plus a group derived from
+the stored mel spectrogram (``music_mel``).
 
 Typical usage::
 
@@ -38,8 +37,7 @@ SKETCH_STORAGE_FRAMES: int = 32
 SKETCH_LOUDNESS_ROW: int = 0
 SKETCH_CENTROID_ROW: int = 1
 SKETCH_PITCH_SLICE: slice = slice(NUM_SKETCH_TRACK_ROWS, NUM_SKETCH_CONTROLS)
-# Mel bins of the stored ``mel_spec`` column, kept whole: the group is the standardised,
-# channel-downmixed mel mean-pooled onto the sketch frame grid.
+# Mel bins of the stored ``mel_spec`` column.
 MEL_SKETCH_CONTROLS: int = 128
 MEL_SKETCH_GROUP: str = "mel"
 MUSIC_MEL_CONTROLS: int = NUM_SKETCH_CONTROLS + MEL_SKETCH_CONTROLS
@@ -95,7 +93,7 @@ _SKETCH_CONTROL_LAYOUTS: Mapping[SketchControlProfile, SketchControlLayout] = {
 
 
 def sketch_control_layout(profile: SketchControlProfile) -> SketchControlLayout:
-    """Return the authoritative channel layout for a sketch profile.
+    """Return the channel layout for a sketch profile.
 
     :param profile: Profile discriminator.
     :returns: Immutable group names and channel slices.
@@ -105,8 +103,6 @@ def sketch_control_layout(profile: SketchControlProfile) -> SketchControlLayout:
 
 class SketchControlSpec(BaseModel):
     """Select the stored sketch-control column and its token budget.
-
-    The selected profile resolves to this module's authoritative channel layout.
 
     .. attribute :: model_config
         Strict immutable Pydantic model configuration.
@@ -128,8 +124,7 @@ class SketchControlSpec(BaseModel):
     profile: SketchControlProfile = "music"
     num_frames: PositiveInt
     num_control_tokens: PositiveInt = 32
-    # Bounded to the documented [0, 1] activation range: a negative threshold
-    # silently disables binning and one above 1 zeroes the whole pitch block.
+    # Below 0 would disable binning; above 1 would zero the whole pitch block.
     pitch_zero_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
 
     @property
@@ -144,7 +139,7 @@ class SketchControlSpec(BaseModel):
 
     @model_validator(mode="after")
     def temporal_layout_matches_token_budget(self) -> "SketchControlSpec":
-        """Reject configurations that lose the stored temporal contract.
+        """Reject a token budget that differs from pooled storage frames.
 
         :returns: The validated sketch-control specification.
         :raises ValueError: Stored frames and model token counts disagree.

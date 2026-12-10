@@ -1,15 +1,7 @@
-"""Render one parameterized MIDI note through the in-process Surge engine.
-
-Usage::
-
-    renderer = SurgePyRenderer(RenderConfig.from_cfg(cfg.render))
-    audio = renderer.render(synth_params, 60, 100, (0.0, 0.5))
-"""
+"""Render predictions and their targets as single MIDI notes through Surge."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Generator, Mapping
 from importlib import import_module
@@ -19,12 +11,20 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from synth_setter.params import ParameterValue, require_scalar_synth_params
+from synth_setter.params import (
+    ParameterValue,
+    ParamSpec,
+    decode_model_output,
+    require_note_params,
+    require_scalar_synth_params,
+    resolve_param_spec,
+    spec_quantize_model_output,
+)
 
 if TYPE_CHECKING:
     from synth_setter.render_wclap import WclapRenderer
 
-# Surge's legacy automation scale is load-bearing for saved host parameter values.
+# Surge's legacy automation scale for integer parameters.
 _SURGE_INT_NORMALIZED_OFFSET = 0.005
 _SURGE_INT_NORMALIZED_SCALE = 0.99
 _SURGEPY_NATIVE_CHANNELS = 2
@@ -33,13 +33,8 @@ _SURGEPY_NATIVE_CHANNELS = 2
 _MIN_ABBREVIATED_COMMIT = 7
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
-# Written into a rendered audio directory by a backend that records what rendered it.
-RENDER_PROVENANCE_FILENAME = "render_provenance.json"
-
-# Engine build, baseline patch bytes, and patch parameter count the identities below
-# were enumerated against; a render refuses to run when any of them drifts.
+# Engine build and patch parameter count the IDs below were read from; renders refuse on drift.
 SURGEPY_VERSION = "1.3.master.f7b97c68"
-SURGE_SIMPLE_PATCH_SHA256 = "a711ad32d8bded0afad53f46477d09c8a284c9708cfebca099751048253be31b"
 _SURGE_SIMPLE_PATCH_PARAMETER_COUNT = 762
 
 # Spec parameter name -> (Surge synth-side ID, Surge display name) in the baseline patch.
@@ -137,13 +132,13 @@ _SURGE_SIMPLE_PARAMETERS: dict[str, tuple[int, str]] = {
 
 
 class SurgePyParameterId(Protocol):
-    """Stable synth-side parameter identifier exposed by SurgePy."""
+    """SurgePy parameter identifier."""
 
     def getSynthSideId(self) -> int: ...  # noqa: D102
 
 
 class SurgePyNamedParam(Protocol):
-    """Named Surge parameter handle accepted by the native engine."""
+    """SurgePy parameter handle."""
 
     def getId(self) -> SurgePyParameterId: ...  # noqa: D102
 
@@ -151,7 +146,7 @@ class SurgePyNamedParam(Protocol):
 
 
 class SurgePySynth(Protocol):
-    """SurgePy synthesizer surface used by the renderer."""
+    """The SurgePy synthesizer methods the renderer calls."""
 
     def getBlockSize(self) -> int: ...  # noqa: D102
 
@@ -195,7 +190,7 @@ class SurgePySynth(Protocol):
 
 
 class SurgePyModule(Protocol):
-    """Module-level SurgePy constructors used by the renderer."""
+    """The SurgePy module functions the renderer calls."""
 
     def createSurge(self, sampleRate: float) -> SurgePySynth: ...  # noqa: D102
 
@@ -207,7 +202,7 @@ class NonFiniteAudioError(ValueError):
 
 
 class WclapConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions live on Fields.
-    """Where the WCLAP backend finds its module and Node, and how it pins randomness."""
+    """WCLAP module path, Node executable and seed."""
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
@@ -233,7 +228,7 @@ class WclapConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions liv
 
 
 class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions live on Fields.
-    """Audio format, note velocity, and Surge patch identity shared by every render."""
+    """Audio format, note velocity, patch, parameter spec and backend of a render."""
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
@@ -251,6 +246,10 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
     )
     synth_version: str = Field(
         description="SurgePy build the installed extension must report before any render."
+    )
+    param_spec: str = Field(
+        default="surge_simple",
+        description="Registered name of the parameter spec rendered rows are decoded with.",
     )
     backend: Literal["surgepy", "wclap"] = Field(
         default="surgepy",
@@ -283,7 +282,7 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
 
     @model_validator(mode="after")
     def _ranges_must_be_sane(self) -> RenderConfig:
-        """Reject out-of-range numeric inputs and patches SurgePy cannot load.
+        """Reject out-of-range numbers and patches that are not ``.fxp``.
 
         :returns: ``self`` unchanged.
         :raises ValueError: A numeric field is out of range, the patch is not ``.fxp``, or
@@ -305,10 +304,10 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
 
 
 def import_surgepy() -> SurgePyModule:
-    """Import the native extension only when a renderer is constructed.
+    """Import the SurgePy native extension.
 
-    :returns: Typed SurgePy module.
-    :raises RuntimeError: If the native extension cannot be imported.
+    :returns: SurgePy module.
+    :raises RuntimeError: If the extension cannot be imported.
     """
     try:
         return cast(SurgePyModule, import_module("surgepy"))
@@ -317,10 +316,10 @@ def import_surgepy() -> SurgePyModule:
 
 
 def _is_abbreviated_commit(component: str) -> bool:
-    """Judge whether a version component identifies a commit.
+    """Return whether a version component is an abbreviated commit.
 
-    :param component: Trailing dot-separated component of a version stamp.
-    :returns: Whether the component is a lowercase hex abbreviation git would emit.
+    :param component: Last dot-separated component of a version stamp.
+    :returns: Whether it is lowercase hex of at least seven digits.
     """
     return len(component) >= _MIN_ABBREVIATED_COMMIT and all(
         character in _HEX_DIGITS for character in component
@@ -328,15 +327,14 @@ def _is_abbreviated_commit(component: str) -> bool:
 
 
 def surgepy_version_matches(actual: str, configured: str) -> bool:
-    """Judge whether two SurgePy stamps name the same build.
+    """Return whether two SurgePy version stamps name the same build.
 
-    Surge bakes ``git rev-parse --short`` into the extension at build time, and that
-    abbreviation widens with the object count of whichever clone produced the wheel,
-    so one pinned commit reaches us as both ``f7b97c68`` and ``f7b97c682``.
+    The stamp ends in ``git rev-parse --short``, whose length varies by clone, so commit
+    abbreviations match when one prefixes the other.
 
     :param actual: Stamp reported by the installed extension.
     :param configured: Stamp pinned by the render configuration.
-    :returns: Whether both stamps identify the same Surge build.
+    :returns: Whether both stamps name the same build.
     """
     if actual == configured:
         return True
@@ -353,7 +351,7 @@ def surgepy_version_matches(actual: str, configured: str) -> bool:
 def _iter_surgepy_named_params(
     value: object,
 ) -> Generator[SurgePyNamedParam, None, None]:
-    """Yield every native parameter handle from SurgePy's nested patch tree.
+    """Yield every parameter handle in SurgePy's nested patch tree.
 
     :param value: Patch node returned by ``SurgeSynthesizer.getPatch()``.
     :yields: Parameter handles in patch order.
@@ -374,9 +372,9 @@ def _iter_surgepy_named_params(
 def _sample_index_at_or_after(time_seconds: float, sample_rate: float) -> int:
     """Return the first sample at or after an event time.
 
-    :param time_seconds: Requested event time in seconds.
+    :param time_seconds: Event time in seconds.
     :param sample_rate: Samples per second.
-    :returns: First sample at or after the event.
+    :returns: Sample index.
     """
     sample_position = time_seconds * sample_rate
     sample_before = math.floor(sample_position)
@@ -392,14 +390,14 @@ def _align_native_attack(
     start_sample: int,
     source_start: int,
 ) -> np.ndarray:
-    """Place the first native attack sample at the requested output sample.
+    """Shift the native buffer so the attack lands on ``start_sample``.
 
-    :param audio: Native buffer shaped ``(2, N)`` with channels first.
-    :param samples: Retained output sample count.
-    :param start_sample: Requested first output sample.
-    :param source_start: Native buffer index where the attack begins.
-    :returns: Stereo float32 output with a silent pre-event prefix.
-    :raises ValueError: If the buffer shape or sample interval cannot satisfy the output.
+    :param audio: Native buffer shaped ``(2, N)``.
+    :param samples: Output sample count.
+    :param start_sample: Output sample of the attack.
+    :param source_start: Native buffer index of the attack.
+    :returns: Float32 audio shaped ``(2, samples)``, silent before ``start_sample``.
+    :raises ValueError: If the buffer shape or sample interval is invalid.
     """
     source_end = source_start + samples - start_sample
     if (
@@ -422,13 +420,13 @@ def _validate_rendered_audio(
     channels: int,
     samples: int,
 ) -> np.ndarray:
-    """Validate the output contract without changing samples.
+    """Check rendered audio is finite and shaped ``(channels, samples)``.
 
-    :param audio: Channel-leading rendered audio.
-    :param channels: Required output channel count.
-    :param samples: Required output sample count.
-    :returns: The validated audio without replacement.
-    :raises ValueError: If the shape is invalid.
+    :param audio: Rendered audio.
+    :param channels: Required channel count.
+    :param samples: Required sample count.
+    :returns: ``audio``, unchanged.
+    :raises ValueError: If the shape is wrong.
     :raises NonFiniteAudioError: If any sample is non-finite.
     """
     if audio.shape != (channels, samples):
@@ -439,10 +437,9 @@ def _validate_rendered_audio(
 
 
 class SurgePyRenderer:
-    """Render Surge patches directly through the in-process Surge engine.
+    """Render Surge patches through SurgePy.
 
-    Every render builds a fresh engine from the baseline patch, so renders are
-    independent of one another.
+    Every render builds a fresh engine from the baseline patch.
 
     .. attribute :: sample_rate
        Render sample rate in Hz.
@@ -453,7 +450,7 @@ class SurgePyRenderer:
     .. attribute :: plugin_state_path
        Absolute path of the baseline ``.fxp`` patch.
     .. attribute :: synth
-       Fresh native engine used by the current render.
+       Engine of the current render.
     """
 
     sample_rate: int
@@ -463,9 +460,9 @@ class SurgePyRenderer:
     synth: SurgePySynth
 
     def __init__(self, config: RenderConfig) -> None:
-        """Validate the engine build and the baseline patch before the first render.
+        """Check the engine build and bind the render settings.
 
-        :param config: Audio format and Surge patch identity.
+        :param config: Audio format, patch path and pinned SurgePy version.
         :raises RuntimeError: If SurgePy is unavailable or its version differs from
             ``config.synth_version``.
         """
@@ -480,24 +477,13 @@ class SurgePyRenderer:
         self.signal_duration_seconds = config.signal_duration_seconds
         self.plugin_state_path = str(Path(config.plugin_state_path).expanduser().resolve())
         self._parameter_ids: dict[str, SurgePyNamedParam] = {}
-        self._verify_patch_digest()
-
-    def _verify_patch_digest(self) -> None:
-        """Reject patch bytes that differ from the baseline the identities were mapped on.
-
-        :raises ValueError: If the patch differs from the mapped baseline.
-        """
-        actual_digest = hashlib.sha256(Path(self.plugin_state_path).read_bytes()).hexdigest()
-        if actual_digest != SURGE_SIMPLE_PATCH_SHA256:
-            raise ValueError("SurgePy patch SHA-256 does not match the parameter map")
 
     def _initialize_synth(self) -> None:
-        """Create a fresh preset-loaded synth and validate mapped native identities.
+        """Create an engine, load the baseline patch and check the mapped parameter IDs.
 
         :raises RuntimeError: If the patch cannot be loaded.
-        :raises ValueError: If the live engine, patch, or parameter identities drifted.
+        :raises ValueError: If the engine version, parameter count or a mapped ID differs.
         """
-        self._verify_patch_digest()
         self.synth = self._surgepy.createSurge(self.sample_rate)
         if not self.synth.loadPatch(self.plugin_state_path):
             raise RuntimeError(f"SurgePy could not load patch {self.plugin_state_path!r}")
@@ -526,12 +512,12 @@ class SurgePyRenderer:
         parameter: SurgePyNamedParam,
         normalized_value: float,
     ) -> float:
-        """Convert one normalized host value to the Surge-native parameter range.
+        """Convert one normalized value to the parameter's native range.
 
-        :param parameter: Live native parameter handle.
-        :param normalized_value: Normalized value in the inclusive range ``[0, 1]``.
-        :returns: Native float, rounded for integer and Boolean parameters.
-        :raises ValueError: If the normalized value or native type is invalid.
+        :param parameter: Parameter handle.
+        :param normalized_value: Value in ``[0, 1]``.
+        :returns: Native value, rounded for integer and Boolean parameters.
+        :raises ValueError: If the value or the parameter type is invalid.
         """
         if not math.isfinite(normalized_value) or not 0.0 <= normalized_value <= 1.0:
             raise ValueError("SurgePy parameter values must be finite and in [0, 1]")
@@ -555,11 +541,10 @@ class SurgePyRenderer:
         raise ValueError(f"unsupported SurgePy parameter type {value_type!r}")
 
     def _apply_parameters(self, params: dict[str, float]) -> None:
-        """Apply normalized values to the fresh native synth.
+        """Write normalized values to the engine.
 
         :param params: Normalized values keyed by spec parameter name.
-        :raises KeyError: If a requested parameter has no mapped native identity; raised before any
-            native write.
+        :raises KeyError: If a name is unmapped; raised before any write.
         """
         unknown = sorted(params.keys() - self._parameter_ids.keys())
         if unknown:
@@ -577,14 +562,14 @@ class SurgePyRenderer:
         start: float,
         end: float,
     ) -> np.ndarray:
-        """Render one note over complete native processing blocks.
+        """Render one note in whole engine blocks.
 
-        :param midi_note: MIDI pitch of the note.
-        :param velocity: MIDI velocity in the inclusive range ``[0, 127]``.
-        :param samples: Exact output sample count after block trimming.
-        :param start: Requested note start in seconds.
-        :param end: Requested note end in seconds.
-        :returns: Stereo output with the native attack aligned to the requested start.
+        :param midi_note: MIDI pitch.
+        :param velocity: MIDI velocity in ``[0, 127]``.
+        :param samples: Output sample count.
+        :param start: Note start in seconds.
+        :param end: Note end in seconds.
+        :returns: Stereo audio with the attack at the requested start.
         """
         start_sample = _sample_index_at_or_after(start, self.sample_rate)
         if start_sample >= samples:
@@ -627,15 +612,15 @@ class SurgePyRenderer:
         velocity: int,
         note_start_and_end: tuple[float, float],
     ) -> np.ndarray:
-        """Render one isolated note through a fresh SurgePy synth.
+        """Render one note on a fresh engine.
 
         :param params: Normalized values keyed by spec parameter name.
-        :param midi_note: MIDI pitch of the note.
-        :param velocity: MIDI velocity in the inclusive range ``[0, 127]``.
-        :param note_start_and_end: Note start and end times in seconds, expanded to
-            cover complete native processing blocks.
-        :returns: Rendered float32 audio shaped ``(channels, samples)``.
-        :raises ValueError: If note timing is invalid.
+        :param midi_note: MIDI pitch.
+        :param velocity: MIDI velocity in ``[0, 127]``.
+        :param note_start_and_end: Note start and end in seconds; the note is held for whole
+            engine blocks.
+        :returns: Float32 audio shaped ``(channels, samples)``.
+        :raises ValueError: If the note times are invalid.
         """
         scalar_params = require_scalar_synth_params(params)
         self._initialize_synth()
@@ -665,13 +650,12 @@ class SurgePyRenderer:
         start_block: int,
         num_blocks: int,
     ) -> None:
-        """Process a valid block interval into the shared stereo output buffer.
+        """Process a block interval into the output buffer.
 
-        :param audio: Two-dimensional SurgePy buffer with two channels and enough samples for the
-            requested block interval.
-        :param start_block: Non-negative first output block to populate.
-        :param num_blocks: Non-negative number of synth blocks to process.
-        :raises ValueError: If the buffer cannot contain the requested interval.
+        :param audio: SurgePy buffer shaped ``(2, N)`` covering the interval.
+        :param start_block: First block to fill.
+        :param num_blocks: Number of blocks to process.
+        :raises ValueError: If the buffer cannot hold the interval.
         """
         block_size = self.synth.getBlockSize()
         required_samples = (start_block + num_blocks) * block_size
@@ -687,9 +671,8 @@ class SurgePyRenderer:
             self.synth.processMultiBlock(audio, start_block, num_blocks)
 
 
-# 16-bit PCM is written by rounding to 32-bit full scale and keeping the top 16 bits, which
-# floors rather than rounds the 16-bit value. The audio metrics are defined on files
-# quantised this way.
+# 16-bit PCM keeps the top 16 bits of the rounded 32-bit value, which floors the 16-bit
+# value; the audio metrics are defined on files quantised this way.
 _INT32_FULL_SCALE = 0x7FFFFFFF
 _INT32_TO_INT16_SHIFT = 16
 
@@ -720,12 +703,12 @@ def _canonical_note_window(
     signal_duration_seconds: float,
     sample_rate: int,
 ) -> tuple[float, float]:
-    """Return a finite chronological prediction window the renderer accepts.
+    """Order and clip a predicted note window to one the renderer accepts.
 
-    :param note_window: Model-predicted note endpoints in seconds.
-    :param signal_duration_seconds: Maximum renderable endpoint in seconds.
-    :param sample_rate: Render sample rate in Hz.
-    :returns: Clipped chronological endpoints separated by at least one available sample.
+    :param note_window: Predicted note endpoints in seconds.
+    :param signal_duration_seconds: Latest allowed endpoint in seconds.
+    :param sample_rate: Sample rate in Hz.
+    :returns: Ordered endpoints within the signal, at least one sample apart.
     :raises ValueError: Either predicted endpoint is non-finite.
     """
     start, end = sorted(float(value) for value in note_window)
@@ -749,23 +732,23 @@ def _write_params_csv(
     target: tuple[Mapping[str, ParameterValue], Mapping[str, object]],
     pred_effective: tuple[Mapping[str, ParameterValue], Mapping[str, object]],
     pred_effective_note_window: tuple[float, float],
+    spec: ParamSpec,
 ) -> None:
-    """Write raw, target, and effective rendered parameters side by side.
+    """Write predicted, target and rendered parameters side by side.
 
-    :param path: Destination CSV path.
-    :param pred: Raw decoded prediction ``(synth values, note values)``.
+    :param path: Destination CSV.
+    :param pred: Decoded prediction ``(synth values, note values)``.
     :param target: Decoded target ``(synth values, note values)``.
     :param pred_effective: Quantized ``(synth values, note values)`` rendered as ``pred.wav``.
-    :param pred_effective_note_window: Canonical note window rendered as ``pred.wav``.
+    :param pred_effective_note_window: Note window rendered as ``pred.wav``.
+    :param spec: Spec whose synth parameters name the rows.
     """
-    # Lazy imports: rendering itself needs neither.
+    # Lazy import: rendering itself does not need it.
     import pandas as pd
-
-    from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
 
     def flatten(params: Mapping[str, ParameterValue]) -> dict[str, float]:
         flattened: dict[str, float] = {}
-        for parameter in SURGE_SIMPLE_PARAM_SPEC.synth_params:
+        for parameter in spec.synth_params:
             value = params[parameter.name]
             if not isinstance(value, np.ndarray):
                 flattened[parameter.name] = float(cast(float, value))
@@ -791,8 +774,8 @@ def _write_params_csv(
 def make_renderer(config: RenderConfig) -> SurgePyRenderer | WclapRenderer:
     """Build the renderer ``config.backend`` names.
 
-    :param config: Audio format, Surge patch identity and backend.
-    :returns: Renderer whose ``render`` takes spec parameters and one note.
+    :param config: Render settings.
+    :returns: Renderer for that backend.
     """
     if config.backend == "wclap":
         # Lazy import: the default backend needs no part of the Node host.
@@ -802,28 +785,74 @@ def make_renderer(config: RenderConfig) -> SurgePyRenderer | WclapRenderer:
     return SurgePyRenderer(config)
 
 
+def _render_pair(
+    renderer: SurgePyRenderer | WclapRenderer,
+    row_params: np.ndarray,
+    target_row: np.ndarray,
+    sample_dir: Path,
+    config: RenderConfig,
+) -> None:
+    """Render one prediction and its target into ``sample_dir``.
+
+    Writes ``pred.wav`` (the quantized prediction), ``target.wav`` (re-rendered, so both
+    come from the same engine) and ``params.csv``.
+
+    :param renderer: Renderer for both.
+    :param row_params: Model-space prediction row.
+    :param target_row: Model-space target row.
+    :param sample_dir: Destination directory; created if absent.
+    :param config: Render settings.
+    """
+    spec = resolve_param_spec(config.param_spec)
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    synth_params, note_values = decode_model_output(row_params, spec)
+    note_params = require_note_params(note_values)
+    effective_row_params = spec_quantize_model_output(row_params, spec)
+    effective_synth_params, effective_note_values = decode_model_output(effective_row_params, spec)
+    effective_note_params = require_note_params(effective_note_values)
+    render_note_window = _canonical_note_window(
+        effective_note_params["note_start_and_end"],
+        signal_duration_seconds=config.signal_duration_seconds,
+        sample_rate=config.sample_rate,
+    )
+    pred_audio = renderer.render(
+        effective_synth_params,
+        int(effective_note_params["pitch"]),
+        config.velocity,
+        render_note_window,
+    )
+
+    target_synth_params, target_note_values = decode_model_output(target_row, spec)
+    target_note_params = require_note_params(target_note_values)
+    target_audio = renderer.render(
+        target_synth_params,
+        int(target_note_params["pitch"]),
+        config.velocity,
+        target_note_params["note_start_and_end"],
+    )
+
+    write_wav(sample_dir / "target.wav", target_audio, config.sample_rate)
+    write_wav(sample_dir / "pred.wav", pred_audio, config.sample_rate)
+    _write_params_csv(
+        sample_dir / "params.csv",
+        pred=(synth_params, note_params),
+        target=(target_synth_params, target_note_params),
+        pred_effective=(effective_synth_params, effective_note_params),
+        pred_effective_note_window=render_note_window,
+        spec=spec,
+    )
+
+
 def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig) -> None:
     """Render every staged prediction row and its target to ``sample_<i>`` directories.
 
-    Reads ``pred-<n>.pt`` and ``target-params-<n>.pt`` batches and writes, per row,
-    ``pred.wav`` (the spec-quantized prediction), ``target.wav`` (the target parameters
-    re-rendered, so both sides come from the same engine) and ``params.csv``.
-
-    :param pred_dir: Directory of prediction and target-parameter tensors.
+    :param pred_dir: Directory of ``pred-<n>.pt`` and ``target-params-<n>.pt`` batches.
     :param output_dir: Destination for the per-sample directories.
-    :param config: Audio format and Surge patch identity.
+    :param config: Render settings.
     """
-    # Lazy imports: rendering itself needs neither.
+    # Lazy import: rendering itself does not need it.
     import torch
 
-    from synth_setter.params import (
-        SURGE_SIMPLE_PARAM_SPEC,
-        decode_model_output,
-        require_note_params,
-        spec_quantize_model_output,
-    )
-
-    spec = SURGE_SIMPLE_PARAM_SPEC
     output_dir.mkdir(parents=True, exist_ok=True)
     renderer = make_renderer(config)
 
@@ -836,62 +865,69 @@ def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig
         target_params = torch.load(
             pred_dir / f"target-params-{batch_index}.pt", map_location="cpu"
         )
-
         for row in range(pred_params.shape[0]):
-            sample_dir = output_dir / f"sample_{current_offset + row}"
-            sample_dir.mkdir(parents=True, exist_ok=True)
-
-            row_params = pred_params[row].float().numpy()
-            synth_params, note_values = decode_model_output(row_params, spec)
-            note_params = require_note_params(note_values)
-            effective_row_params = spec_quantize_model_output(row_params, spec)
-            effective_synth_params, effective_note_values = decode_model_output(
-                effective_row_params, spec
+            _render_pair(
+                renderer,
+                pred_params[row].float().numpy(),
+                target_params[row].float().numpy(),
+                output_dir / f"sample_{current_offset + row}",
+                config,
             )
-            effective_note_params = require_note_params(effective_note_values)
-            render_note_window = _canonical_note_window(
-                effective_note_params["note_start_and_end"],
-                signal_duration_seconds=config.signal_duration_seconds,
-                sample_rate=config.sample_rate,
-            )
-            pred_audio = renderer.render(
-                effective_synth_params,
-                int(effective_note_params["pitch"]),
-                config.velocity,
-                render_note_window,
-            )
-
-            target_synth_params, target_note_values = decode_model_output(
-                target_params[row].float().numpy(), spec
-            )
-            target_note_params = require_note_params(target_note_values)
-            target_audio = renderer.render(
-                target_synth_params,
-                int(target_note_params["pitch"]),
-                config.velocity,
-                target_note_params["note_start_and_end"],
-            )
-
-            write_wav(sample_dir / "target.wav", target_audio, config.sample_rate)
-            write_wav(sample_dir / "pred.wav", pred_audio, config.sample_rate)
-            _write_params_csv(
-                sample_dir / "params.csv",
-                pred=(synth_params, note_params),
-                target=(target_synth_params, target_note_params),
-                pred_effective=(effective_synth_params, effective_note_params),
-                pred_effective_note_window=render_note_window,
-            )
-
         current_offset += pred_params.shape[0]
 
-    provenance = getattr(renderer, "provenance", None)
-    if provenance is not None:
-        # Beside the audio, so every clip names the bridge commit, module and seed it came from.
-        (output_dir / RENDER_PROVENANCE_FILENAME).write_text(json.dumps(provenance, indent=2))
+
+def render_prediction_table(table: Path, output_dir: Path, config: RenderConfig) -> int:
+    """Render a prediction dataset to ``sample_<source_row>`` directories, resumably.
+
+    Rows whose directory exists are skipped; nothing checks that it came from the same
+    predictions or render settings.
+
+    :param table: Dataset written by :func:`synth_setter.predict.predict`.
+    :param output_dir: Destination for the per-sample directories.
+    :param config: Render settings.
+    :returns: Number of rows rendered by this call.
+    """
+    # Lazy imports: rendering from tensor files needs neither.
+    import shutil
+
+    import lance
+
+    from synth_setter.predict import (
+        PRED_PARAMS_RAW_FIELD,
+        SOURCE_ROW_FIELD,
+        TARGET_PARAMS_FIELD,
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rows = (
+        lance.dataset(str(table))
+        .to_table(columns=[SOURCE_ROW_FIELD, PRED_PARAMS_RAW_FIELD, TARGET_PARAMS_FIELD])
+        .to_pydict()
+    )
+    renderer: SurgePyRenderer | WclapRenderer | None = None
+    rendered = 0
+    for source_row, raw, target in zip(*rows.values(), strict=True):
+        sample_dir = output_dir / f"sample_{source_row}"
+        if sample_dir.is_dir():
+            continue
+        # Built on first use: a fully rendered directory needs no engine.
+        renderer = renderer or make_renderer(config)
+        partial = output_dir / f"sample_{source_row}.partial"
+        shutil.rmtree(partial, ignore_errors=True)
+        _render_pair(
+            renderer,
+            np.asarray(raw, dtype=np.float32),
+            np.asarray(target, dtype=np.float32),
+            partial,
+            config,
+        )
+        partial.rename(sample_dir)
+        rendered += 1
+    return rendered
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Render the prediction directory named on the command line.
+    """Render the prediction directory or dataset named on the command line.
 
     :param argv: Explicit arguments; ``None`` reads ``sys.argv``.
     """
@@ -899,15 +935,21 @@ def main(argv: list[str] | None = None) -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="Render staged predictions and their targets.")
-    parser.add_argument("pred_dir", type=Path)
+    parser.add_argument(
+        "pred_dir",
+        type=Path,
+        help="Directory of pred-N.pt files, or a predictions .lance dataset.",
+    )
     parser.add_argument("output_dir", type=Path)
     parser.add_argument(
         "--config", required=True, help="RenderConfig as JSON (RenderConfig.model_dump_json())."
     )
     args = parser.parse_args(argv)
-    render_prediction_dir(
-        args.pred_dir, args.output_dir, RenderConfig.model_validate_json(args.config)
-    )
+    config = RenderConfig.model_validate_json(args.config)
+    if args.pred_dir.suffix == ".lance":
+        render_prediction_table(args.pred_dir, args.output_dir, config)
+    else:
+        render_prediction_dir(args.pred_dir, args.output_dir, config)
 
 
 if __name__ == "__main__":

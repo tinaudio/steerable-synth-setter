@@ -11,8 +11,7 @@ test: ## End-to-end tests that run on CPU (rendering tests skip without their en
 test-gpu: ## The compiled-path regression test; needs a CUDA GPU
 	uv run --no-sync pytest -m gpu
 
-# The golden bundle's module.wasm: from WCLAP_ARCHIVE (surge-xt-1.3.4.wclap.tgz) when given,
-# else from this repository's release. The digest is the one render_wclap.py pins.
+# From WCLAP_ARCHIVE when given, else from this repository's release.
 WCLAP_RELEASE := wclap-module-v1
 WCLAP_MODULE_SHA256 := $(shell sed -n 's/^WCLAP_MODULE_SHA256: Final = "\(.*\)"$$/\1/p' src/synth_setter/render_wclap.py)
 wclap-module: ## Write wclap/module.wasm, the module render.backend=wclap runs

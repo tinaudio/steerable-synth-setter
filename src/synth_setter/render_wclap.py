@@ -5,9 +5,7 @@ Usage::
     renderer = WclapRenderer(RenderConfig.from_cfg(cfg.render))  # render.backend=wclap
     audio = renderer.render(synth_params, 60, 100, (0.0, 0.5))
 
-One warm Node process (``wclap_host/host.mjs``) runs openDAW's ``BridgeRender.render``
-from ``third_party/opendaw``; every render gets a fresh plugin instance. The plugin has no
-file access, so only the pinned baseline patch, which needs no factory content, renders.
+The plugin has no file access: a patch that needs Surge factory content renders wrong.
 """
 
 from __future__ import annotations
@@ -23,27 +21,34 @@ import struct
 import subprocess
 import threading
 import weakref
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, Final
 
 import numpy as np
+import torch
 
-from synth_setter.params import ParameterValue, require_scalar_synth_params
+from synth_setter.params import (
+    ContinuousParameter,
+    EventTensors,
+    ParameterValue,
+    ParamSpec,
+    require_scalar_synth_params,
+    resolve_param_spec,
+)
 from synth_setter.render import (
     _SURGE_SIMPLE_PARAMETERS,
-    SURGE_SIMPLE_PATCH_SHA256,
     RenderConfig,
     _validate_rendered_audio,
 )
 
 log = logging.getLogger(__name__)
 
-# module.wasm of the golden bundle (surge-xt-1.3.4.wclap.tgz) and the CLAP id it registers.
+# SHA-256 of the pinned module.wasm, and the CLAP id it registers.
 WCLAP_MODULE_SHA256: Final = "1478715fcd43cf741652b795a7309534e08c9d7c37cae782b544a5c513d9dca0"
 SURGE_XT_CLAP_ID: Final = "com.tinaudio.surge-xt-134"
-# Commit of the openDAW fork that third_party/opendaw/src is an exact copy of.
+# openDAW fork commit vendored in third_party/opendaw/src.
 OPENDAW_FORK_COMMIT: Final = "717e58604dbf9ce38eccb0bf22adb15173ae0934"
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[2]
@@ -54,10 +59,9 @@ _MAGIC: Final = b"WCL1"
 _HEADER_LENGTH: Final = struct.Struct("<I")
 _NATIVE_CHANNELS: Final = 2
 _MIDI_VELOCITY_MAX: Final = 127
-# clap/events.h note event types, and the channel, port and note id the bridge delivers.
+# clap/events.h note event types.
 _CLAP_NOTE_ON, _CLAP_NOTE_OFF = 0, 1
-_NOTE_CONSTANTS: Final = {"channel": 0, "port_index": 0, "note_id": -1}
-# The first reply of a host carries Node's start and the module compile.
+# A host's first reply includes Node start-up and the module compile.
 _FIRST_REPLY_TIMEOUT_SECONDS: Final = 30.0
 _REPLY_TIMEOUT_SECONDS: Final = 10.0
 _MAX_RENDERS_PER_HOST: Final = 500
@@ -133,6 +137,215 @@ def resolve_clap_ids(reported: Sequence[Mapping[str, Any]]) -> dict[str, int]:
             )
         resolved[name] = ids[0]
     return resolved
+
+
+def verify_clap_ids(reported: Sequence[Mapping[str, Any]], spec: ParamSpec) -> None:
+    """Check the CLAP ids and ranges baked into a spec against what the live plugin reports.
+
+    :param reported: The plugin's parameters after the baseline state: ``id``, ``name``,
+        ``min`` and ``max``.
+    :param spec: Spec whose event module carries the ids.
+    :raises ValueError: An id is reported zero or several times, names another parameter,
+        or the plugin's range does not cover every value the module can emit.
+    """
+    assert spec.event_module is not None
+    by_id: dict[int, list[Mapping[str, Any]]] = {}
+    for parameter in reported:
+        by_id.setdefault(int(parameter["id"]), []).append(parameter)
+    for parameter, clap_id in zip(
+        spec.synth_params, spec.event_module.get_buffer("param_id").tolist(), strict=True
+    ):
+        assert isinstance(parameter, ContinuousParameter)
+        display_name = _SURGE_SIMPLE_PARAMETERS[parameter.name][1]
+        hits = by_id.get(clap_id, [])
+        if len(hits) != 1 or hits[0]["name"] != display_name:
+            raise ValueError(
+                f"the WCLAP reports {[hit['name'] for hit in hits]} for id {clap_id}, which the "
+                f"spec gives {display_name!r}; the module and the spec have drifted apart"
+            )
+        if not hits[0]["min"] <= parameter.min <= parameter.max <= hits[0]["max"]:
+            raise ValueError(
+                f"{display_name!r} spans [{parameter.min}, {parameter.max}] in the spec, outside "
+                f"the plugin's [{hits[0]['min']}, {hits[0]['max']}]"
+            )
+
+
+def frame(seconds: float, *, up: bool, sample_rate: int, frames: int) -> int:
+    """Return the frame an event at ``seconds`` lands on, kept inside the clip.
+
+    :param seconds: Event time in seconds.
+    :param up: Round up; true only for a note off.
+    :param sample_rate: Render sample rate in Hz.
+    :param frames: Clip length in frames.
+    :returns: ``min(ceil or floor(seconds * sample_rate), frames - 1)``.
+    """
+    return min((math.ceil if up else math.floor)(seconds * sample_rate), frames - 1)
+
+
+def check_events(
+    events: EventTensors,
+    reported: Sequence[Mapping[str, Any]],
+    *,
+    sample_rate: int,
+    frames: int,
+) -> tuple[list[int], list[int]]:
+    """Check every event row before any is sent, and return each row's frame.
+
+    :param events: One tensor per CLAP event field.
+    :param reported: The plugin's parameters: ``id``, ``min`` and ``max``.
+    :param sample_rate: Render sample rate in Hz.
+    :param frames: Clip length in frames.
+    :returns: Frames of the parameter rows and of the note rows.
+    :raises ValueError: A column has the wrong shape, an id is not the plugin's, a value,
+        time or note field is out of range, frames go backwards, or a note off has no
+        note on.
+    """
+    parameter_rows, note_rows = len(events.param_id), len(events.note_type)
+    for name, column in events._asdict().items():
+        rows = note_rows if name.startswith("note_") else parameter_rows
+        if column.ndim != 1 or len(column) != rows:
+            raise ValueError(f"event column {name} has shape {tuple(column.shape)}")
+    ranges = {int(parameter["id"]): parameter for parameter in reported}
+    for clap_id, value, seconds in zip(
+        events.param_id.tolist(),
+        events.param_value.tolist(),
+        events.param_time.tolist(),
+        strict=True,
+    ):
+        if clap_id not in ranges:
+            raise ValueError(f"the plugin reports no parameter with id {clap_id}")
+        if not ranges[clap_id]["min"] <= value <= ranges[clap_id]["max"]:
+            raise ValueError(f"parameter {clap_id} value {value} is outside the plugin's range")
+        if not (math.isfinite(seconds) and seconds >= 0):
+            raise ValueError(f"parameter {clap_id} time {seconds} is not a time")
+    notes = list(
+        zip(
+            events.note_type.tolist(),
+            events.note_port_index.tolist(),
+            events.note_channel.tolist(),
+            events.note_key.tolist(),
+            events.note_id.tolist(),
+            events.note_velocity.tolist(),
+            events.note_time.tolist(),
+            strict=True,
+        )
+    )
+    still_open: Counter[tuple[int, int, int, int]] = Counter()
+    for kind, port, channel, key, note_id, velocity, seconds in notes:
+        if kind not in (_CLAP_NOTE_ON, _CLAP_NOTE_OFF):
+            raise ValueError(f"note type {kind} is neither note on nor note off")
+        # The bridge has one note port.
+        in_range = 0 <= key <= 127 and 0 <= channel <= 15 and -1 <= note_id < 2**31 and port == 0
+        if not (in_range and 0 <= velocity <= 1 and math.isfinite(seconds) and seconds >= 0):
+            raise ValueError(f"note event {(kind, port, channel, key, note_id)} is out of range")
+        if kind == _CLAP_NOTE_ON:
+            still_open[port, channel, key, note_id] += 1
+        elif still_open[port, channel, key, note_id] == 0:
+            raise ValueError(f"note off {(port, channel, key, note_id)} has no note on")
+        else:
+            still_open[port, channel, key, note_id] -= 1
+    parameter_frames = [
+        frame(seconds, up=False, sample_rate=sample_rate, frames=frames)
+        for seconds in events.param_time.tolist()
+    ]
+    note_frames = [
+        frame(seconds, up=kind == _CLAP_NOTE_OFF, sample_rate=sample_rate, frames=frames)
+        for kind, *_, seconds in notes
+    ]
+    if parameter_frames != sorted(parameter_frames) or note_frames != sorted(note_frames):
+        raise ValueError("event frames go backwards")
+    return parameter_frames, note_frames
+
+
+def spec_event_tensors(
+    spec: ParamSpec,
+    params: Mapping[str, float],
+    midi_note: int,
+    velocity: int,
+    note_start_and_end: tuple[float, float],
+) -> EventTensors:
+    """Build the events of one note from the spec's event module.
+
+    Only the parameters given get a row; the others keep the baseline patch's value.
+
+    :param spec: Spec whose event module builds the events.
+    :param params: Parameter values keyed by spec parameter name.
+    :param midi_note: MIDI pitch of the note.
+    :param velocity: MIDI velocity; must be the one the spec's event module was built with.
+    :param note_start_and_end: Note start and end in seconds.
+    :returns: One tensor per CLAP event field.
+    :raises ValueError: The spec has no event module, or ``velocity`` is not the spec's.
+    """
+    module = spec.event_module
+    if module is None:
+        raise ValueError("the spec was built without CLAP ids, so it has no event module")
+    if velocity / _MIDI_VELOCITY_MAX != float(module.get_buffer("note_velocity")[0]):
+        raise ValueError(f"velocity {velocity} is not the one the parameter spec fixes")
+    names = [parameter.name for parameter in spec.synth_params]
+    given = torch.tensor([name in params for name in names])
+    values = torch.tensor([params.get(name, 0.0) for name in names], dtype=torch.float64)
+    events = module.events(
+        values, torch.tensor(midi_note), torch.tensor(note_start_and_end, dtype=torch.float64)
+    )
+    return events._replace(
+        **{
+            name: column[given]
+            for name, column in events._asdict().items()
+            if name.startswith("param_")
+        }
+    )
+
+
+def bridge_events(
+    events: EventTensors,
+    reported: Sequence[Mapping[str, Any]],
+    *,
+    sample_rate: int,
+    frames: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check events and turn them into openDAW ``BridgeRender.Events``.
+
+    :param events: One tensor per CLAP event field; times in seconds.
+    :param reported: The plugin's parameters: ``id``, ``min`` and ``max``.
+    :param sample_rate: Render sample rate in Hz.
+    :param frames: Clip length in frames.
+    :returns: Parameter events and note events, note times in frames.
+    :raises ValueError: A row is invalid, or a parameter event is not at frame 0.
+    """
+    parameter_frames, note_frames = check_events(
+        events, reported, sample_rate=sample_rate, frames=frames
+    )
+    if any(parameter_frames):
+        # BridgeRender.ParameterEvent carries no time.
+        raise ValueError("the bridge delivers parameter events at frame 0 only")
+    parameters = [
+        {"param_id": clap_id, "value": value}
+        for clap_id, value in zip(
+            events.param_id.tolist(), events.param_value.tolist(), strict=True
+        )
+    ]
+    notes = [
+        {
+            "type": kind,
+            "time": at,
+            "key": key,
+            "velocity": velocity,
+            "channel": channel,
+            "port_index": port,
+            "note_id": note_id,
+        }
+        for kind, at, key, velocity, channel, port, note_id in zip(
+            events.note_type.tolist(),
+            note_frames,
+            events.note_key.tolist(),
+            events.note_velocity.tolist(),
+            events.note_channel.tolist(),
+            events.note_port_index.tolist(),
+            events.note_id.tolist(),
+            strict=True,
+        )
+    ]
+    return parameters, notes
 
 
 def _pump_frames(stream: IO[bytes], frames: queue.Queue[Any]) -> None:
@@ -239,9 +452,7 @@ class _Host:
 class WclapRenderer:
     """Render Surge patches through the Surge XT WCLAP hosted by openDAW's bridge in Node.
 
-    Every render is a fresh plugin instance laid over the baseline patch, with the random
-    bytes and clock the plugin reads reset from ``seed``: one request always renders to the
-    same samples, whatever was rendered before it.
+    Renders start from the baseline patch and are deterministic per ``render.wclap.seed``.
 
     .. attribute :: sample_rate
        Render sample rate in Hz.
@@ -251,32 +462,24 @@ class WclapRenderer:
        Duration of each rendered sample.
     .. attribute :: plugin_state_path
        Absolute path of the baseline ``.fxp`` patch.
-    .. attribute :: provenance
-       What rendered: backend, seed, openDAW fork commit, and once a host has started the
-       module digest and the Node version.
     """
 
     sample_rate: int
     channels: int
     signal_duration_seconds: float
     plugin_state_path: str
-    provenance: dict[str, Any]
 
     def __init__(self, config: RenderConfig) -> None:
         """Check everything a render needs that can be checked without starting the host.
 
         :param config: Audio format, Surge patch identity, and the ``wclap`` settings.
         :raises FileNotFoundError: Node, the bridge bundle or ``module.wasm`` is missing.
-        :raises ValueError: The patch or the module is not the pinned one.
+        :raises ValueError: The module is not the pinned one.
         """
         self.sample_rate = config.sample_rate
         self.channels = config.channels
         self.signal_duration_seconds = config.signal_duration_seconds
         self.plugin_state_path = str(Path(config.plugin_state_path).expanduser().resolve())
-        patch_digest = hashlib.sha256(Path(self.plugin_state_path).read_bytes()).hexdigest()
-        if patch_digest != SURGE_SIMPLE_PATCH_SHA256:
-            # The plugin cannot read factory content, and only this patch is known not to need any.
-            raise ValueError("WCLAP patch SHA-256 does not match the parameter map")
         node = shutil.which(str(Path(config.wclap.node_path).expanduser()))
         if node is None:
             raise FileNotFoundError(
@@ -301,14 +504,10 @@ class WclapRenderer:
                 f"{WCLAP_MODULE_SHA256}"
             )
         self._seed = config.wclap.seed
+        self._spec = resolve_param_spec(config.param_spec)
         self._host: _Host | None = None
-        self._clap_ids: dict[str, int] = {}
+        self._reported: list[dict[str, Any]] = []
         self._next_id = 0
-        self.provenance = {
-            "backend": "wclap",
-            "seed": self._seed,
-            "bridgeCommit": OPENDAW_FORK_COMMIT,
-        }
 
     def close(self) -> None:
         """Stop the host; the next render starts a new one."""
@@ -317,10 +516,10 @@ class WclapRenderer:
             self._host = None
 
     def _started_host(self) -> _Host:
-        """Return the running host, starting one and resolving parameter ids if there is none.
+        """Return the running host, starting one and verifying the spec's ids if there is none.
 
-        A new host that dies or does not answer is a ``_HostLost``; a spec parameter the
-        plugin does not report exactly once is a ``ValueError``.
+        A new host that dies or does not answer is a ``_HostLost``; a spec id the plugin
+        does not report for the same parameter is a ``ValueError``.
 
         :returns: A host that answered ``hello``.
         :raises WclapRenderError: The plugin did not load.
@@ -343,9 +542,9 @@ class WclapRenderer:
                 raise WclapRenderError(
                     f"the WCLAP did not load: {reply['message']}\n{host.last_output()}"
                 )
-            self._clap_ids = resolve_clap_ids(reply["params"])
+            verify_clap_ids(reply["params"], self._spec)
+            self._reported = reply["params"]
             unless_started.pop_all()
-        self.provenance.update(moduleSha256=reply["moduleSha256"], node=reply["node"])
         self._host = host
         return host
 
@@ -416,6 +615,27 @@ class WclapRenderer:
             self.close()
             raise WclapRenderError(f"the WCLAP host was lost twice: {error}\n{output}") from error
 
+    def render_event_tensors(self, events: EventTensors, samples: int) -> np.ndarray:
+        """Render events given as one tensor per CLAP field, over the baseline patch.
+
+        Every row is checked before anything is sent. Times are seconds; a note on lands
+        on the frame holding it, a note off on the first frame at or after it.
+
+        :param events: Output of a spec's event module, or a selection of its rows.
+        :param samples: Frames to render.
+        :returns: Stereo float32 audio shaped ``(2, samples)``.
+        :raises WclapRenderError: The host did not start, or the plugin failed.
+        """
+        # The ranges the rows are checked against come from the live plugin.
+        try:
+            self._started_host()
+        except _HostLost as error:
+            raise WclapRenderError(f"the WCLAP host did not start: {error}") from error
+        parameters, notes = bridge_events(
+            events, self._reported, sample_rate=self.sample_rate, frames=samples
+        )
+        return self.render_events(parameters, notes, samples)
+
     def render(
         self,
         params: Mapping[str, ParameterValue],
@@ -425,16 +645,16 @@ class WclapRenderer:
     ) -> np.ndarray:
         """Render one isolated note through a fresh plugin instance.
 
+        Only the parameters given are sent.
+
         :param params: Normalized values keyed by spec parameter name.
         :param midi_note: MIDI pitch of the note.
-        :param velocity: MIDI velocity in the inclusive range ``[0, 127]``.
-        :param note_start_and_end: Note start and end times in seconds: on at the frame
-            holding the start, off at the first frame at or after the end, both inside the
-            clip; the plugin's onset is not realigned.
+        :param velocity: MIDI velocity; must be the one the spec's event module was built with.
+        :param note_start_and_end: Note start and end in seconds, inside the clip; the
+            plugin's onset is not realigned.
         :returns: Rendered float32 audio shaped ``(channels, samples)``.
         :raises KeyError: A parameter has no mapped Surge identity.
-        :raises ValueError: Note timing is invalid, or the host refused the request.
-        :raises WclapRenderError: The host did not start, or the plugin failed.
+        :raises ValueError: Note timing or velocity is invalid, or the host refused the request.
         """
         scalar_params = require_scalar_synth_params(params)
         unknown = sorted(scalar_params.keys() - _SURGE_SIMPLE_PARAMETERS.keys())
@@ -444,29 +664,10 @@ class WclapRenderer:
         if not 0.0 <= start < end <= self.signal_duration_seconds:
             raise ValueError("note times must satisfy 0 <= start < end <= signal duration")
         samples = int(self.sample_rate * self.signal_duration_seconds)
-        # Frames and velocities as openDAW's Sound Match builds them (events.mjs, modelEvents):
-        # on at the floor, off at the ceiling, both inside the clip, release velocity 0.
-        last_sample = samples - 1
-        start_sample = min(math.floor(start * self.sample_rate), last_sample)
-        end_sample = min(math.ceil(end * self.sample_rate), last_sample)
-        note = {"key": midi_note, **_NOTE_CONSTANTS}
-        on_velocity = velocity / _MIDI_VELOCITY_MAX
-        # The ids come from the live plugin, so the host must be up before they are read.
-        try:
-            self._started_host()
-        except _HostLost as error:
-            raise WclapRenderError(f"the WCLAP host did not start: {error}") from error
-        stereo = self.render_events(
-            [
-                {"param_id": self._clap_ids[name], "value": value}
-                for name, value in scalar_params.items()
-            ],
-            [
-                {"type": _CLAP_NOTE_ON, "time": start_sample, "velocity": on_velocity, **note},
-                {"type": _CLAP_NOTE_OFF, "time": end_sample, "velocity": 0.0, **note},
-            ],
-            samples,
+        events = spec_event_tensors(
+            self._spec, scalar_params, midi_note, velocity, note_start_and_end
         )
+        stereo = self.render_event_tensors(events, samples)
         matched = (
             stereo if self.channels == _NATIVE_CHANNELS else stereo.mean(axis=0, keepdims=True)
         )

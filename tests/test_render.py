@@ -53,8 +53,7 @@ def test_some_sampled_patch_is_audible(renderer: SurgePyRenderer) -> None:
 
 
 def test_different_patches_render_different_audio(renderer: SurgePyRenderer) -> None:
-    # Surge is not bit-reproducible across renders of one patch, so "same patch, same
-    # bytes" is not a property this test can claim; distinct patches differing is.
+    # Surge renders of one patch are not bit-identical, so only distinct patches are compared.
     first, second = _render(renderer, seed=0), _render(renderer, seed=1)
 
     assert not np.array_equal(first, second)

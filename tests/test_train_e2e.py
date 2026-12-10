@@ -14,12 +14,11 @@ from synth_setter.model import VSTFlowMatchingModule
 from synth_setter.networks import SketchControlTokens
 from tests.conftest import PATHS, read_metrics
 
-# Control channels each path's sketch tokenizer consumes; None means no sketch tokens at all.
+# Control channels per path; None means no sketch tokens.
 SKETCH_CHANNELS = {"baseline": None, "sketch": 386, "sketch_mel": 514}
 
 
-# Parameter error of a sample that ignores the target entirely: unit-variance noise against
-# parameters uniform on [-1, 1] gives 1 + 1/3.
+# Error of a sample that ignores the target: unit-variance noise against U[-1, 1] is 1 + 1/3.
 UNTRAINED_PARAM_MSE = 4 / 3
 
 
@@ -90,7 +89,7 @@ def test_gradient_norms_are_computed_only_on_logging_steps(
 
     logged = read_metrics(run_dir)["encoder/grad_2.0_norm_total"]
     assert [step for step, _ in logged] == [6, 13, 20]
-    # One call each for the vector field and the encoder, on the three logging steps only.
+    # One call each for the vector field and the encoder, on logging steps only.
     assert calls == 2 * len(logged)
 
 

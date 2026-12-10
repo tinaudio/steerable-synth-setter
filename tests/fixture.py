@@ -28,9 +28,8 @@ def _fixed_list(values: np.ndarray) -> pa.Array:
 def write_dataset(root: Path) -> Path:
     """Write ``train/val/test.lance`` and ``stats.npz`` under ``root``.
 
-    The mel is a fixed linear image of the parameters plus noise, so a model that learns
-    reduces its parameter error and "converges" is a real claim, not noise fitting. Only
-    the test split carries audio, because only prediction reads it.
+    The mel is a linear image of the parameters plus noise, so it is learnable. Only the
+    test split carries audio.
 
     :param root: Directory to create.
     :returns: ``root``.
@@ -41,7 +40,7 @@ def write_dataset(root: Path) -> Path:
     projection = (projection / np.sqrt(width)).astype(np.float32)
     for seed, (split, rows) in enumerate(SPLIT_ROWS.items()):
         rng = np.random.default_rng(seed)
-        # Drawn from the spec, so every row decodes to a renderable patch and note window.
+        # Drawn from the spec, so every row decodes to a renderable patch.
         params = np.stack(
             [
                 SURGE_SIMPLE_PARAM_SPEC.encode(*SURGE_SIMPLE_PARAM_SPEC.sample(rng))

@@ -1,19 +1,11 @@
 """Score how well re-rendered predictions follow the sketch they were conditioned on.
 
-The sketch controls are features of audio (Sketch2Sound, arXiv:2412.08550 / FlashFoley):
-A-weighted loudness and spectral centroid on fixed affine ``[-1, 1]`` scales, and PESTO's
-raw pitch activation matrix in ``[0, 1]``, all on the 100 fps mel frame grid. Adherence is
-measured by running that extractor on a probe's ``pred.wav`` renders and comparing with the
-sketch the model was given: mean absolute contour error for loudness and centroid, pitch
-error in semitones over frames voiced in both, and loudness and pitch transport terms
-(one-dimensional Wasserstein-1 distances via cumulative sums) on the same pair.
+The sketch controls (Sketch2Sound, arXiv:2412.08550) are A-weighted loudness and spectral
+centroid in ``[-1, 1]`` and PESTO pitch activations in ``[0, 1]``, on the mel frame grid.
+They are extracted from a probe's ``pred.wav`` renders and compared with the staged sketch.
 
-Typical usage::
-
-    python -m synth_setter.sketch_adherence val_audio_probe/step-10000
-
-which reads ``predictions/`` and ``audio/`` under the probe directory and writes
-``metrics/sketch_adherence.json``.
+``python -m synth_setter.sketch_adherence <probe_dir>`` reads ``predictions/`` and ``audio/``
+and writes ``metrics/sketch_adherence.json``.
 """
 
 from __future__ import annotations
@@ -48,7 +40,7 @@ AUDIO_DIRNAME = "audio"
 METRICS_DIRNAME = "metrics"
 SKETCH_TARGETS_FILENAME = "sketch-targets-0.pt"
 SKETCH_META_FILENAME = "sketch-meta.json"
-# One human-readable provenance string per staged row.
+# One provenance string per staged row.
 SKETCH_SOURCES_FILENAME = "sketch-sources.json"
 SKETCH_ADHERENCE_FILENAME = "sketch_adherence.json"
 
@@ -64,33 +56,30 @@ _SCALAR = ""
 _MIDI_A4 = 69.0
 _MIDI_MAX = 127.0
 _A4_HZ = 440.0
-# Guards log2(0) -> -inf and negative inputs -> NaN ahead of the MIDI clamp.
+# Frequency of MIDI 0; clamping to it keeps log2 finite.
 _MIN_HZ = _A4_HZ * 2.0 ** (-_MIDI_A4 / 12.0)
-# PESTO step in ms matching the 100 fps mel grid for every sample rate.
+# PESTO step in ms, on the mel frame grid.
 _PESTO_STEP_MS = 1000.0 / MEL_FRAMES_PER_SECOND
 
-# Match FlashFoley's A-weighted loudness front end; constants below define it.
+# FlashFoley's A-weighted loudness front end.
 _LOUDNESS_SAMPLE_RATE = 16000
 _LOUDNESS_N_FFT = 1024
 _LOUDNESS_REF_DB = 20.0
 _LOUDNESS_MIN_DB = -100.0
 _LOUDNESS_MAX_DB = 80.0
-# Treat frames outside the clip-relative peak range as that clip's floor.
+# Cells more than this below the clip's peak are raised to that floor.
 _LOUDNESS_PEAK_RANGE_DB = 80.0
 
-# A render within a semitone of the sketch is on pitch; a bin is a third of one, and
-# re-rendering the target's own parameters jitters the pooled argmax by a bin.
+# On pitch means within a semitone: re-rendering alone jitters the argmax by a bin.
 _PITCH_TOLERANCE_SEMITONES = 1.0
-# Short scale for glides, long scale for note content; sized from the val-split dwell times.
+# Tile frames to weight: short tiles for glides, long ones for note content.
 DEFAULT_SKETCH_PITCH_WINDOWS: Final[Mapping[int, float]] = {4: 0.5, 16: 0.5}
-# Stored loudness is ``(db - (-100)) / 180 * 2 - 1`` over the fixed ``[-100, 80]`` dB range.
+# Stored loudness maps ``[-100, 80]`` dB affinely onto ``[-1, 1]``.
 _LOUDNESS_DB_SPAN = 90.0
 _LOUDNESS_DB_OFFSET = -10.0
-# Uniform floor so an empty row normalises to the uniform distribution instead of NaN,
-# sized as a fraction of the target row's mass at a 0.1 percent smear.
+# Uniform floor as a fraction of the target row's mass: an empty row becomes uniform, not NaN.
 _MASS_FLOOR_FRACTION = 1e-3
-# Absolute lower bound for rows whose target carries no mass; those rows are masked out of
-# the mean, but a 0 / 0 in them would still surface as NaN.
+# Absolute floor for rows whose target carries no mass, so they do not divide 0 / 0.
 _MASS_FLOOR = 1e-12
 
 _pesto_model: torch.nn.Module | None = None
@@ -145,8 +134,7 @@ def sketch_num_frames(num_samples: int, sample_rate: int) -> int:
 def load_pesto_model(device: str | torch.device | None = None) -> torch.nn.Module:
     """Load and cache the PESTO model on the 10 ms sketch frame grid.
 
-    :param device: Torch device to hold the weights; ``None`` keeps the weights where they
-        are, which is CPU for a freshly loaded model.
+    :param device: Device for the weights; ``None`` leaves them where they are.
     :returns: The cached process-wide model.
     """
     global _pesto_model
@@ -155,8 +143,7 @@ def load_pesto_model(device: str | torch.device | None = None) -> torch.nn.Modul
         import pesto
 
         _pesto_model = pesto.load_model(DEFAULT_PESTO_CHECKPOINT, step_size=_PESTO_STEP_MS)
-    # The weights are the only record of their device: a tracking global would
-    # desync whenever a caller moves this shared module.
+    # Read the device from the weights: callers may have moved this shared module.
     current = next(_pesto_model.parameters()).device
     if device is not None and torch.device(device) != current:
         _pesto_model = _pesto_model.to(device)
@@ -220,8 +207,7 @@ def _a_weighting_db(device: torch.device) -> torch.Tensor:
     global _a_weights
     if _a_weights is None:
         freqs = librosa.fft_frequencies(sr=_LOUDNESS_SAMPLE_RATE, n_fft=_LOUDNESS_N_FFT)
-        # A-weighting is -inf at DC and librosa reaches it through log10(0); the value is
-        # exact, the warning is not, so only the audible bins go through the library.
+        # A-weighting is -inf at DC; skipping that bin avoids librosa's log10(0) warning.
         curve = np.full(freqs.shape, -np.inf)
         curve[1:] = librosa.A_weighting(freqs[1:], min_db=None) - _LOUDNESS_REF_DB
         _a_weights = torch.tensor(curve, dtype=torch.float32)[:, None]
@@ -233,10 +219,6 @@ def _loudness_batch(
     mono: Float[torch.Tensor, "batch time"], sample_rate: int
 ) -> Float[torch.Tensor, "batch 1 frames"]:
     """A-weighted per-frame loudness in signed-unit dB scale for a mono batch.
-
-    Follows the FlashFoley recipe: 16 kHz STFT power in dB with a per-clip
-    ``peak - 80`` floor, A-weighting added, mean across bins, then the fixed
-    ``[-100, 80]`` dB affine to ``[-1, 1]``.
 
     :param mono: Waveforms at ``sample_rate``.
     :param sample_rate: Audio sample rate in Hz.
@@ -281,7 +263,7 @@ def _centroid_batch(
         mono,
         sample_rate,
         pad=0,
-        # Hamming, as the stored mel uses, so the centroid and mel front ends agree.
+        # Hamming, as the stored mel uses.
         window=torch.hamming_window(win, device=mono.device),
         n_fft=win,
         hop_length=mel_hop_length(sample_rate),
@@ -299,12 +281,11 @@ def _pitch_batch(
 ) -> Float[torch.Tensor, f"batch {SKETCH_PITCH_BINS} frames"]:
     """Raw PESTO pitch-activation matrices for a mono batch.
 
-    Rows are pitch-bin probabilities in ``[0, 1]`` (three bins per semitone; a frame's
-    bins sum to ~1 when voiced and stay near zero on silence), left unthresholded.
+    Rows are pitch-bin probabilities in ``[0, 1]``, unthresholded.
 
     :param mono: Waveforms at ``sample_rate``.
     :param sample_rate: Audio sample rate in Hz.
-    :returns: Activation tracks at the PESTO step size (10 ms).
+    :returns: Activation tracks on the 10 ms grid.
     """
     _preds, _confidence, _, activations = load_pesto_model(device=mono.device)(mono, sample_rate)
     return activations.detach().to(torch.float32).transpose(1, 2)
@@ -315,9 +296,6 @@ def extract_sketch_controls_batch(
     audio: torch.Tensor, sample_rate: int, device: str | torch.device | None = None
 ) -> Float[torch.Tensor, f"batch {NUM_SKETCH_CONTROLS} frames"]:
     """Extract all sketch controls for an audio batch.
-
-    Every track follows the batch, so moving it here puts the whole extractor, PESTO
-    included, on one device.
 
     :param audio: ``(B, C, T)`` waveforms.
     :param sample_rate: Audio sample rate in Hz.
@@ -368,9 +346,7 @@ def loudness_amplitude(
 ) -> Float[torch.Tensor, "*shape"]:
     """Undo the stored loudness affine and return linear amplitude.
 
-    The stored row is an A-weighted mean spectrum level, so ratios within a clip are
-    meaningful while absolute levels across clips are only loosely comparable. Inputs are
-    clamped to the storage range so an overshooting estimate cannot explode the scale.
+    Inputs are clamped to the storage range.
 
     :param stored: Loudness in the ``[-1, 1]`` storage convention.
     :returns: ``10 ** (dB / 20)`` with ``dB`` the unmapped A-weighted level.
@@ -421,9 +397,8 @@ def _windows(
 ) -> Float[torch.Tensor, _WINDOWED_SHAPE]:
     """Cut the roll into non-overlapping tiles of ``window`` frames, zero-padding the tail.
 
-    Tiles rather than sliding windows: a lag inside a tile is then free and every frame sits
-    in exactly one tile, so the onset weighs the same as a middle frame. Overlapping windows
-    would charge a lag in every window that contains the target but not the prediction.
+    Tiles, not sliding windows: every frame sits in exactly one tile, and a lag inside a
+    tile is free.
 
     :param roll: ``(batch, channels, frames)`` controls.
     :param window: Frames per tile.
@@ -484,9 +459,7 @@ def time_axis_w1(
 ) -> Float[torch.Tensor, _SCALAR]:
     """Transport along time, in frames, of per-frame mass pooled over channels.
 
-    Each clip is normalised once, so the cost of a shift does not depend on where in the
-    clip it happens and a quiet region keeps its share of the clip's mass. Clips whose
-    target carries no mass are excluded.
+    Each clip is normalised once. Clips whose target carries no mass are excluded.
 
     :param pred: Predicted non-negative roll ``(batch, channels, frames)``.
     :param target: Target roll, same shape.
@@ -505,11 +478,9 @@ def sketch_transport_terms(
 ) -> tuple[Float[torch.Tensor, _SCALAR], Float[torch.Tensor, _SCALAR]]:
     """Score the loudness and pitch groups of a sketch as transport distances.
 
-    Loudness is the transport along time of its linear amplitude, as a fraction of the
-    clip, plus the per-frame L1 of the stored level: amplitude spans nine decades over the
-    storage range, so the level is scored in stored (dB-affine) units. Pitch is the
-    transport along the pitch axis of activations pooled inside the tiles of
-    :data:`DEFAULT_SKETCH_PITCH_WINDOWS`, each as a fraction of the pitch range, weighted.
+    Loudness: transport along time of linear amplitude, as a fraction of the clip, plus
+    the per-frame L1 of the stored level. Pitch: transport along the pitch axis within the
+    tiles of :data:`DEFAULT_SKETCH_PITCH_WINDOWS`, as a fraction of the pitch range, weighted.
 
     :param pred: Music controls ``(batch, controls, frames)`` in stored units.
     :param target: Target music controls, same shape.
@@ -525,7 +496,7 @@ def sketch_transport_terms(
     for window in DEFAULT_SKETCH_PITCH_WINDOWS:
         if not 1 <= window <= frames:
             raise ValueError(f"pitch window must be within [1, {frames}], got {window}")
-    # Cumulative sums and the 1e-3 floor need float32.
+    # Cumulative sums and the mass floor need float32.
     pred = pred.float()
     target = target.float()
     pred_amplitude = loudness_amplitude(pred[:, SKETCH_LOUDNESS_ROW]).unsqueeze(1)
@@ -566,11 +537,11 @@ def sketch_adherence_metrics(
 
     A frame is voiced when its strongest pitch activation reaches ``pitch_zero_threshold``;
     its pitch is the argmax bin. Pitch error and accuracy pool the jointly voiced frames of
-    every row, so an octave slip on one frame cannot swamp the median.
+    every row.
 
     :param pred: Music controls extracted from the re-rendered predictions.
-    :param target: Controls the model was conditioned on, on the same grid; a four-group
-        profile's rows below the music block are not scored, as no extractor produces them.
+    :param target: Controls the model was conditioned on, on the same grid; rows past the
+        music block are not scored.
     :param pitch_zero_threshold: Activation deciding whether a frame is voiced.
     :returns: ``sketch_loudness_l1`` and ``sketch_centroid_l1`` (stored units),
         ``sketch_loudness_loss``, and the pitch measures that are defined:
@@ -603,7 +574,7 @@ def sketch_adherence_metrics(
             pitch_zero_threshold=pitch_zero_threshold,
         )
     )
-    # Recall is defined exactly when the target is voiced somewhere, as the pitch transport is.
+    # The pitch transport is defined when recall is: the target is voiced somewhere.
     if "sketch_pitch_voicing_recall" in metrics:
         metrics["sketch_pitch_loss"] = float(pitch_loss)
     return metrics
@@ -669,8 +640,7 @@ def extract_probe_sketch_controls(
 ) -> Float[torch.Tensor, _CONTROLS_SHAPE]:
     """Extract sketch controls from every ``pred.wav`` under ``audio_dir``.
 
-    The renders are pooled to ``num_frames`` and zero-binned exactly as the datamodule
-    prepares stored sketches, so the result is comparable with a staged target.
+    Pooled to ``num_frames`` and zero-binned as the datamodule prepares stored sketches.
 
     :param audio_dir: Probe ``audio/`` directory in ``sample_<i>`` layout.
     :param sample_rate: Sample rate the renders were written at.

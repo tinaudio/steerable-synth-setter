@@ -1,19 +1,12 @@
-"""The method: a conditional flow-matching LightningModule over synth parameters.
+"""Conditional flow-matching LightningModule over synth parameters.
 
-Training regresses the straight-line velocity ``x1 - x0`` between Gaussian noise ``x0`` and the
-target parameter vector ``x1`` at a uniformly sampled time, conditioned on the encoded mel and,
-on the sketch paths, on sketch control tokens. Inference integrates the learnt field from noise
-with RK4 (or Euler, ``sample_method``) under classifier-free guidance: two branches without a
-sketch, three with one.
+Training regresses the velocity ``x1 - x0`` between noise ``x0`` and target parameters ``x1``
+at a uniform random time, conditioned on the encoded mel and, with a sketch, on control tokens.
+Sampling integrates the field from noise under classifier-free guidance: two branches without
+a sketch, three with one.
 
-The three experiments differ only in ``sketch_controls``:
-
-- baseline: ``None``. Content is dropped with one 10% draw.
-- sketch: 386 control channels in three groups (loudness, centroid, pitch).
-- sketch-mel: the same plus a 128-channel mel group (514 channels, four groups).
-
-On the sketch paths every group and the content stream are dropped independently, and a
-further global draw drops everything at once, so content is absent about 19% of the time.
+CFG dropout differs by path: one content draw without a sketch; with one, independent draws
+per sketch group and for content, plus a global draw that drops everything.
 """
 
 from __future__ import annotations
@@ -49,10 +42,7 @@ _SampleBatch = Mapping[str, Shaped[torch.Tensor, _BATCH_ANY_SHAPE] | None]
 
 @jaxtyped(typechecker=beartype)
 def _normalize_cfg_strength(value: object, name: str) -> float:
-    """Widen a composed guidance scale to the ``float`` the jaxtyped sampling boundary requires.
-
-    Hydra composes a bare CLI ``0``/``1``/``2`` as ``int``, which then reaches sampling
-    unchanged and fails the first validation batch rather than the override (#3023).
+    """Return a guidance scale as ``float``; Hydra composes a bare CLI ``1`` as ``int``.
 
     :param value: Composed guidance scale.
     :param name: Hyperparameter name, quoted in the error.
@@ -67,19 +57,19 @@ def _normalize_cfg_strength(value: object, name: str) -> float:
 _FIXED_TIME_PERCENT_CENTERS = tuple(range(5, 100, 10))
 
 
-# torch 2.11 Inductor's loop reordering after fusion reads stale memory in stacked
-# transformer training graphs: the AST's bf16 output turns to garbage rows on some steps.
+# torch 2.11 Inductor's loop reordering after fusion reads stale memory in the compiled
+# bf16 encoder, which then emits garbage rows on some steps.
 _INDUCTOR_OPTIONS: Final = {"loop_ordering_after_fusion": False}
 
 
 @dataclass(frozen=True)
 class ConditioningKeepMasks:
-    """Positive keep state for every identity-bearing conditioning stream.
+    """Keep masks for the content stream and each sketch group (True = kept).
 
     .. attribute :: content
-       Content-conditioning keep state shaped ``(batch,)``.
+       ``(batch,)`` content keep mask.
     .. attribute :: sketch_groups
-       Per-sketch-group keep state shaped ``(batch, 3)``.
+       ``(batch, groups)`` per-sketch-group keep mask.
     """
 
     content: Bool[torch.Tensor, _BATCH_SHAPE]
@@ -88,12 +78,12 @@ class ConditioningKeepMasks:
 
 @dataclass(frozen=True)
 class ControlTokenBranches:
-    """Full-sketch and PE-only control-token states for CFG sampling.
+    """Control tokens for the CFG sampling branches.
 
     .. attribute :: conditional
-       Full sketch-control tokens used by sketch-only and content-plus-sketch branches.
+       Full sketch tokens, for the sketch and content-plus-sketch branches.
     .. attribute :: unconditional
-       PE-only tokens used by the unconditional branch.
+       Positional-encoding-only tokens, for the unconditional branch.
     """
 
     conditional: Float[torch.Tensor, "batch tokens d_model"]
@@ -102,7 +92,7 @@ class ControlTokenBranches:
 
 @dataclass(frozen=True)
 class TrainStepOutputs:
-    """Loss terms produced by one training step.
+    """Loss terms of one training step.
 
     .. attribute :: loss
        Flow-matching loss.
@@ -130,12 +120,12 @@ def joint_cfg_velocity(
     unconditional_field: _TimeField,
     cfg_strength: float,
 ) -> _TimeField:
-    """Build one joint two-branch classifier-free-guidance velocity.
+    """Build the two-branch classifier-free-guidance velocity.
 
-    :param conditional_field: Content-plus-sketch conditional time field.
-    :param unconditional_field: Unconditional time field.
-    :param cfg_strength: Joint classifier-free-guidance scale.
-    :returns: Two-argument guided velocity field.
+    :param conditional_field: Conditional field.
+    :param unconditional_field: Unconditional field.
+    :param cfg_strength: Guidance scale.
+    :returns: Guided velocity field over ``(x, t)``.
     """
     return lambda x, t: (
         (1 - cfg_strength) * unconditional_field(x, t) + cfg_strength * conditional_field(x, t)
@@ -151,14 +141,14 @@ def multi_cfg_velocity(
     sketch_cfg_strength: float,
     content_cfg_strength: float,
 ) -> _TimeField:
-    """Build a three-branch field with independent sketch and content guidance.
+    """Build the three-branch velocity with separate sketch and content guidance.
 
-    :param unconditional_field: Field without content or sketch controls.
-    :param sketch_field: Field conditioned only on sketch controls.
-    :param content_sketch_field: Field conditioned on content and sketch controls.
-    :param sketch_cfg_strength: Guidance scale for adding sketch controls.
-    :param content_cfg_strength: Guidance scale for adding content conditioning.
-    :returns: Two-argument guided velocity field.
+    :param unconditional_field: Field without content or sketch.
+    :param sketch_field: Field conditioned on the sketch only.
+    :param content_sketch_field: Field conditioned on content and sketch.
+    :param sketch_cfg_strength: Guidance scale for the sketch.
+    :param content_cfg_strength: Guidance scale for the content.
+    :returns: Guided velocity field over ``(x, t)``.
     """
 
     @jaxtyped(typechecker=beartype)
@@ -166,11 +156,11 @@ def multi_cfg_velocity(
         x: Shaped[torch.Tensor, "batch ..."],
         t: Shaped[torch.Tensor, "batch 1"],
     ) -> Shaped[torch.Tensor, "batch ..."]:
-        """Evaluate each branch once and combine its guidance delta.
+        """Evaluate each branch once and combine them.
 
-        :param x: Shared trajectory point evaluated by every branch.
-        :param t: Shared flow time evaluated by every branch.
-        :returns: Unconditional velocity plus separately scaled sketch and content deltas.
+        :param x: Trajectory point.
+        :param t: Flow time.
+        :returns: Unconditional velocity plus the scaled sketch and content deltas.
         """
         unconditional = unconditional_field(x, t)
         sketch = sketch_field(x, t)
@@ -193,14 +183,14 @@ def build_guided_velocity(
     sketch_cfg_strength: float,
     control_tokens: ControlTokenBranches | None = None,
 ) -> _TimeField:
-    """Bind content and optional control tokens into classifier-free-guidance branches.
+    """Build the guided velocity: two branches without control tokens, three with.
 
     :param field: Model velocity field.
-    :param conditioning: Encoded content conditioning for the conditional branch.
-    :param cfg_strength: Classifier-free-guidance scale for content conditioning.
-    :param sketch_cfg_strength: Guidance scale for sketch controls; unused without them.
-    :param control_tokens: Complete full-sketch and PE-only control-token state.
-    :returns: Two-argument guided velocity field.
+    :param conditioning: Encoded content conditioning.
+    :param cfg_strength: Content guidance scale.
+    :param sketch_cfg_strength: Sketch guidance scale; unused without control tokens.
+    :param control_tokens: Both control-token branches, or ``None`` without a sketch.
+    :returns: Guided velocity field over ``(x, t)``.
     """
     if control_tokens is None:
         return joint_cfg_velocity(
@@ -225,13 +215,12 @@ def _bind_branch(
     conditioning: Shaped[torch.Tensor, "batch ..."] | None,
     control_tokens: Float[torch.Tensor, "batch tokens d_model"] | None,
 ) -> _TimeField:
-    """Bind one CFG branch's conditioning into a two-argument time field.
+    """Bind one CFG branch's conditioning into a field over ``(x, t)``.
 
     :param field: Model velocity field.
-    :param conditioning: Encoded content conditioning, or ``None`` for the
-        unconditional branch.
-    :param control_tokens: This branch's control tokens, or ``None`` without sketch support.
-    :returns: Two-argument velocity field over parameter state and time.
+    :param conditioning: Encoded content conditioning, or ``None`` to drop it.
+    :param control_tokens: This branch's control tokens, or ``None`` without a sketch.
+    :returns: Velocity field over ``(x, t)``.
     """
 
     @jaxtyped(typechecker=beartype)
@@ -239,11 +228,11 @@ def _bind_branch(
         x: Shaped[torch.Tensor, "batch ..."],
         t: Shaped[torch.Tensor, "batch 1"],
     ) -> Shaped[torch.Tensor, "batch ..."]:
-        """Evaluate one bound guidance branch.
+        """Evaluate the branch.
 
-        :param x: Shared trajectory point.
-        :param t: Shared flow time.
-        :returns: Raw field output.
+        :param x: Trajectory point.
+        :param t: Flow time.
+        :returns: Field output.
         """
         return (
             field(x, t, conditioning)
@@ -261,13 +250,13 @@ def rk4_step(
     t: Float[torch.Tensor, "batch 1"],
     dt: float | Float[torch.Tensor, "batch 1"],
 ) -> Float[torch.Tensor, "batch params"]:
-    """Advance a two-argument time field by one classical RK4 step.
+    """Advance ``x`` by one classical RK4 step.
 
-    :param f: Time field accepting only parameter state and time.
-    :param x: Current parameter state.
+    :param f: Velocity field over ``(x, t)``.
+    :param x: Current state.
     :param t: Current flow time.
-    :param dt: Integration step in warped time.
-    :returns: Parameter state after one RK4 step.
+    :param dt: Step size.
+    :returns: State after the step.
     """
     k1 = f(x, t)
     k2 = f(x + dt * k1 / 2, t + dt / 2)
@@ -284,13 +273,13 @@ def euler_step(
     t: Float[torch.Tensor, "batch 1"],
     dt: float | Float[torch.Tensor, "batch 1"],
 ) -> Float[torch.Tensor, "batch params"]:
-    """Advance a two-argument time field by one explicit Euler step.
+    """Advance ``x`` by one explicit Euler step.
 
-    :param f: Time field accepting only parameter state and time.
-    :param x: Current parameter state.
+    :param f: Velocity field over ``(x, t)``.
+    :param x: Current state.
     :param t: Current flow time.
-    :param dt: Integration step in warped time.
-    :returns: Parameter state after one Euler step.
+    :param dt: Step size.
+    :returns: State after the step.
     """
     return x + dt * f(x, t)
 
@@ -319,11 +308,11 @@ def integrate_flow(
 ) -> Float[torch.Tensor, "batch params"]:
     """Integrate a velocity field from noise at t=0 to a sample at t=1.
 
-    :param velocity: Two-argument time field over parameter state and time.
-    :param noise: Initial state shaped ``(batch, params)``.
-    :param steps: Number of equal integration steps.
-    :param method: Integrator applied at every step.
-    :returns: Terminal parameter state.
+    :param velocity: Velocity field over ``(x, t)``.
+    :param noise: ``(batch, params)`` initial state.
+    :param steps: Number of equal steps.
+    :param method: Integrator.
+    :returns: State at t=1.
     """
     step = _STEPPERS[method]
     t = torch.zeros(noise.shape[0], 1, device=noise.device)
@@ -339,7 +328,7 @@ def integrate_flow(
 
 
 class VSTFlowMatchingModule(LightningModule):
-    """Flow-matching LightningModule for VST parameter prediction (CFG + ODE sampling)."""
+    """Flow-matching LightningModule predicting synth parameters from audio."""
 
     def __init__(
         self,
@@ -363,30 +352,26 @@ class VSTFlowMatchingModule(LightningModule):
         test_sketch_cfg_strength: float,
         compile: bool = False,
     ) -> None:
-        """Wire the encoder/vector-field and persist the flow-matching hyperparameters.
+        """Store the networks and hyperparameters.
 
         :param encoder: Mel encoder producing the content conditioning.
-        :param vector_field: Network predicting the flow velocity field.
-        :param optimizer: ``functools.partial``-style optimizer factory (Hydra
-            ``_partial_: true``); invoked in :meth:`configure_optimizers`.
-        :param scheduler: ``functools.partial``-style scheduler factory.
-        :param num_params: Parameter-vector width the field operates on.
-        :param sketch_controls: Optional sketch-control spec enabling control-token
-            injection into the vector field.
-        :param sample_method: Integrator for validation, test and prediction sampling;
-            the ``*_sample_steps`` counts are its steps.
-        :param sketch_dropout_rate: Independent per-sketch-group drop probability.
-        :param all_conditioning_dropout_rate: Probability of dropping content and
-            every sketch group in one global event.
-        :param cfg_dropout_rate: Independent content-conditioning drop probability
-            during training (CFG).
-        :param validation_sample_steps: RK4 integration steps used at validation.
-        :param validation_cfg_strength: Content guidance strength at validation.
-        :param validation_sketch_cfg_strength: Sketch guidance strength at validation.
-        :param test_sample_steps: RK4 integration steps used at test.
-        :param test_cfg_strength: Content guidance strength at test and prediction.
-        :param test_sketch_cfg_strength: Sketch guidance strength at test and prediction.
-        :param compile: Whether to compile the encoder and vector field during fit setup.
+        :param vector_field: Network predicting the velocity.
+        :param optimizer: Optimizer factory (Hydra ``_partial_: true``).
+        :param scheduler: Scheduler factory (Hydra ``_partial_: true``).
+        :param num_params: Parameter-vector width.
+        :param sketch_controls: Sketch-control spec, or ``None`` for the baseline.
+        :param sample_method: Integrator for validation, test and prediction.
+        :param sketch_dropout_rate: Per-sketch-group drop probability.
+        :param all_conditioning_dropout_rate: Probability of dropping content and every
+            sketch group together.
+        :param cfg_dropout_rate: Content drop probability.
+        :param validation_sample_steps: Integration steps at validation.
+        :param validation_cfg_strength: Content guidance scale at validation.
+        :param validation_sketch_cfg_strength: Sketch guidance scale at validation.
+        :param test_sample_steps: Integration steps at test and prediction.
+        :param test_cfg_strength: Content guidance scale at test and prediction.
+        :param test_sketch_cfg_strength: Sketch guidance scale at test and prediction.
+        :param compile: Compile the encoder and vector field at fit setup.
         :raises ValueError: The parameter spec width differs from ``num_params``.
         """
         super().__init__()
@@ -444,7 +429,7 @@ class VSTFlowMatchingModule(LightningModule):
     def _probability_path(
         self, x0: torch.Tensor, x1: torch.Tensor, t: torch.Tensor
     ) -> torch.Tensor:
-        """Interpolate between noise and data along the rectified path.
+        """Interpolate linearly between noise and data.
 
         :param x0: Noise sample.
         :param x1: Target parameters.
@@ -463,11 +448,11 @@ class VSTFlowMatchingModule(LightningModule):
     def _sample_conditioning_keep_masks(
         self, batch_size: int, device: torch.device
     ) -> ConditioningKeepMasks:
-        """Draw independent stream keeps and apply the global all-drop event (sketch paths only).
+        """Draw the sketch-path keep masks: independent per stream, then one global drop.
 
-        :param batch_size: Rows in the current batch.
+        :param batch_size: Rows in the batch.
         :param device: Device the masks are drawn on.
-        :returns: Positive content and per-sketch-group keep masks.
+        :returns: Content and per-sketch-group keep masks.
         """
         content = torch.rand(batch_size, device=device) > self.hparams.cfg_dropout_rate
         sketch_groups = (
@@ -489,19 +474,17 @@ class VSTFlowMatchingModule(LightningModule):
         Shaped[torch.Tensor, "batch ..."],
         Float[torch.Tensor, "batch tokens d_model"] | None,
     ]:
-        """Encode the content stream and apply this step's sampled dropout policy.
+        """Encode the mel and apply this step's CFG dropout.
 
-        :param batch: Model batch carrying content conditioning, plus ``sketch_ctrl``
-            whenever a sketch spec is configured.
-        :returns: Post-dropout conditioning, and sketch control tokens (``None`` without a
-            configured spec).
+        :param batch: Model batch; carries ``sketch_ctrl`` when a sketch is configured.
+        :returns: Conditioning after dropout, and control tokens (``None`` without a sketch).
         """
         conditioning = self.encoder(self._mel_from_batch(batch))
         if conditioning.shape[1] > 1 and self._is_trainer_logging_step():
             self._log_slot_cosine(conditioning.detach())
         if self.sketch_tokens is None:
-            # Legacy path: apply_dropout draws its own mask, keeping the no-sketch
-            # RNG stream identical to runs from before sketch support.
+            # apply_dropout draws its own mask here: a different RNG stream from the sketch
+            # path. Do not unify them.
             z, _ = self.vector_field.apply_dropout(conditioning, self.hparams.cfg_dropout_rate)
             return z, None
 
@@ -513,11 +496,11 @@ class VSTFlowMatchingModule(LightningModule):
     def _control_token_branches_from_batch(
         self, batch: _SampleBatch
     ) -> ControlTokenBranches | None:
-        """Build complete full-sketch and PE-only control branches for inference.
+        """Build both control-token branches for sampling.
 
-        :param batch: Model batch carrying sketch controls when configured.
-        :returns: Both control-token branches, or ``None`` without sketch support.
-        :raises ValueError: The active sketch-control field is ``None``.
+        :param batch: Model batch.
+        :returns: Both control-token branches, or ``None`` without a sketch.
+        :raises ValueError: A sketch is configured and the batch's ``sketch_ctrl`` is ``None``.
         """
         if self.sketch_tokens is None:
             return None
@@ -537,12 +520,11 @@ class VSTFlowMatchingModule(LightningModule):
 
     @jaxtyped(typechecker=beartype)
     def _is_trainer_logging_step(self) -> bool:
-        """Whether this step falls on Lightning's own logging cadence.
+        """Whether this step falls on Lightning's logging cadence.
 
         :returns: True on the logging cadence; False when detached from a trainer.
         """
-        # self.trainer raises when detached, so the private attribute is the only probe
-        # that works for direct _train_step calls outside a fit loop.
+        # self.trainer raises when detached; the private attribute does not.
         if self._trainer is None:
             return False
         every = self.trainer.log_every_n_steps
@@ -550,12 +532,9 @@ class VSTFlowMatchingModule(LightningModule):
 
     @jaxtyped(typechecker=beartype)
     def _log_slot_cosine(self, conditioning: Float[torch.Tensor, "batch slots dim"]) -> None:
-        """Log how far apart the per-layer conditioning slots sit before dropout.
+        """Log the mean cosine between conditioning slots; near one means they collapsed.
 
-        A value approaching one means nominally separate slots have converged to the same read, so
-        the extra slots carry nothing the field's layers can distinguish.
-
-        :param conditioning: Detached layerwise conditioning.
+        :param conditioning: Detached per-layer conditioning.
         """
         slots = torch.nn.functional.normalize(conditioning, dim=-1)
         gram = slots @ slots.transpose(-2, -1)
@@ -565,10 +544,10 @@ class VSTFlowMatchingModule(LightningModule):
         self.log("train/slot_cosine", mean, on_step=True, on_epoch=False)
 
     def _train_step(self, batch: dict[str, torch.Tensor]) -> TrainStepOutputs:
-        """Run one training forward pass and assemble every term the logger consumes.
+        """Run one training forward pass.
 
-        :param batch: Batch carrying mel, params, noise, and sketch controls when configured.
-        :returns: Flow loss, its per-parameter breakdowns, and the regularization penalty.
+        :param batch: Model batch.
+        :returns: Flow loss, its per-parameter breakdowns, and the penalty.
         """
         params = batch["params"]
         # Noise is drawn, and optimal-transport matched to the params, by the data loader.
@@ -615,11 +594,10 @@ class VSTFlowMatchingModule(LightningModule):
     def _accumulate_param_mse(self, outputs: TrainStepOutputs, batch_size: int) -> None:
         """Add one step's per-parameter errors to the epoch totals.
 
-        One vector add per series per step, with no read-back: logging each parameter's mean every
-        step costs hundreds of tiny kernels and logger updates.
+        Logged once per epoch: logging every parameter every step is slow.
 
         :param outputs: This step's loss terms.
-        :param batch_size: Rows the step's means were taken over, the epoch mean's weight.
+        :param batch_size: Rows in the step; its weight in the epoch mean.
         """
         step = torch.stack((outputs.per_param_flow_mse, outputs.per_param_endpoint_mse))
         step = step.detach().float() * batch_size
@@ -630,7 +608,7 @@ class VSTFlowMatchingModule(LightningModule):
 
     @jaxtyped(typechecker=beartype)
     def on_train_epoch_start(self) -> None:
-        """Start the epoch's per-parameter error totals from zero."""
+        """Reset the epoch's per-parameter error totals."""
         self._epoch_param_mse, self._epoch_param_mse_rows = None, 0
 
     @jaxtyped(typechecker=beartype)
@@ -676,7 +654,7 @@ class VSTFlowMatchingModule(LightningModule):
         sketch_cfg_strength: float,
         control_tokens: ControlTokenBranches | None = None,
     ) -> torch.Tensor:
-        """Integrate the guided field from ``noise`` conditioned on ``mel``.
+        """Sample parameters from ``noise`` conditioned on ``mel``.
 
         :param mel: Normalised mel spectrogram.
         :param noise: Initial state shaped ``(batch, num_params)``.
@@ -706,15 +684,15 @@ class VSTFlowMatchingModule(LightningModule):
         sketch_cfg_strength: float,
         sample_steps: int | None = None,
     ) -> Float[torch.Tensor, "batch params"]:
-        """Sample model-space parameters from explicit reusable noise.
+        """Sample model-space parameters from caller-supplied noise.
 
-        :param batch: Model batch carrying content and sketch conditioning.
-        :param noise: Float32 initial state shaped ``(batch, num_params)``.
+        :param batch: Model batch.
+        :param noise: Finite float32 ``(batch, num_params)`` initial state on the batch's device.
         :param content_cfg_strength: Non-negative content guidance scale.
         :param sketch_cfg_strength: Non-negative sketch guidance scale.
-        :param sample_steps: Positive integration steps, or the checkpoint test default.
-        :returns: Sampled model-space parameter rows.
-        :raises ValueError: Noise, guidance, or integration steps violate the checkpoint contract.
+        :param sample_steps: Positive integration steps; ``None`` uses ``test_sample_steps``.
+        :returns: Sampled model-space parameters.
+        :raises ValueError: Noise, a guidance scale, or the step count is invalid.
         """
         conditioning = self._mel_from_batch(batch)
         expected_shape = (conditioning.shape[0], self.hparams.num_params)
@@ -751,10 +729,10 @@ class VSTFlowMatchingModule(LightningModule):
         predicted: Float[torch.Tensor, "batch params"],
         target: Float[torch.Tensor, "batch params"],
     ) -> None:
-        """Log row-weighted signed pitch residual means in semitones.
+        """Log mean signed pitch residuals in semitones.
 
-        :param predicted: Sampled model-space parameter vectors.
-        :param target: Ground-truth model-space parameter vectors.
+        :param predicted: Sampled model-space parameters.
+        :param target: Ground-truth model-space parameters.
         """
         residuals = midi_pitch_residuals(predicted, target, self._param_spec)
         for decode_policy, values in residuals.items():
@@ -774,11 +752,11 @@ class VSTFlowMatchingModule(LightningModule):
         batch: dict[str, Shaped[torch.Tensor, ...]],
         noise: Float[torch.Tensor, "batch params"] | None = None,
     ) -> dict[str, Shaped[torch.Tensor, ""]]:
-        """Score one-step endpoints at fixed time centers with conditional inference.
+        """Score one-step endpoint estimates at fixed flow times, guidance scale 1.
 
-        :param batch: Held-out batch carrying targets and conditioning.
-        :param noise: Fixed initial state reused at every center; defaults to batch noise.
-        :returns: Per-center unweighted MSE and their equal-bin mean.
+        :param batch: Held-out batch.
+        :param noise: Initial state reused at every time; defaults to the batch noise.
+        :returns: MSE per time and their mean.
         """
         x1 = batch["params"]
         x0 = batch["noise"] if noise is None else noise
@@ -811,11 +789,11 @@ class VSTFlowMatchingModule(LightningModule):
         batch: dict[str, Shaped[torch.Tensor, ...]],
         noise: Float[torch.Tensor, "batch params"],
     ) -> None:
-        """Accumulate fixed-time endpoint diagnostics with row-aware DDP reduction.
+        """Log the fixed-time endpoint metrics, weighted by batch size.
 
-        :param stage: Evaluation split namespace.
+        :param stage: Metric namespace.
         :param batch: Held-out batch.
-        :param noise: Fixed initial state shared across all time centers.
+        :param noise: Initial state reused at every time.
         """
         metrics = {
             f"{stage}/{name}": value
@@ -921,7 +899,7 @@ class VSTFlowMatchingModule(LightningModule):
             self.encoder.compile(options=_INDUCTOR_OPTIONS)
 
     def on_before_optimizer_step(self, optimizer) -> None:
-        # on_step values are dropped off the logging cadence, and every norm is a read-back.
+        # Off the logging cadence the values are dropped, and every norm is a read-back.
         if not self.trainer._logger_connector.should_update_logs:
             return
         vf_norms = grad_norm(self.vector_field, 2.0)
@@ -940,18 +918,14 @@ class VSTFlowMatchingModule(LightningModule):
         gradient_clip_val: int | float | None = None,
         gradient_clip_algorithm: str | None = None,
     ) -> None:
-        """Reject a non-finite gradient before clipping rescales every parameter by NaN.
+        """Raise on a non-finite gradient norm, which clipping would spread to every weight.
 
-        ``clip_grad_norm_`` defaults to ``error_if_nonfinite=False``, so one overflowing
-        row turns the total norm into NaN and poisons all weights; the failure then
-        surfaces a step later as a diverged parameter estimate. Runs under 32-bit
-        precision only — an AMP ``GradScaler`` produces transient infs by design.
+        Not for use with an AMP ``GradScaler``, which produces transient infs by design.
 
-        :param optimizer: Optimizer whose gradients are about to be clipped.
-        :param gradient_clip_val: Clip threshold Lightning resolves from the trainer.
-        :param gradient_clip_algorithm: Clip algorithm Lightning resolves from the trainer.
-        :raises ValueError: The total gradient norm is not finite: some gradient is non-finite,
-            or the norm itself overflows.
+        :param optimizer: Optimizer whose gradients are clipped.
+        :param gradient_clip_val: Clip threshold from the trainer.
+        :param gradient_clip_algorithm: Clip algorithm from the trainer.
+        :raises ValueError: The total gradient norm is not finite.
         """
         # One norm and one read-back; a per-tensor check costs a read-back per tensor.
         gradients = [p.grad for p in self.parameters() if p.grad is not None]

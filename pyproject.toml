@@ -68,9 +68,13 @@ cu128 = [
 synth-setter-train = "synth_setter.train:main"
 synth-setter-eval = "synth_setter.eval:main"
 synth-setter-fill = "synth_setter.fill:main"
+synth-setter-predict = "synth_setter.predict:main"
 
 [dependency-groups]
 dev = [
+  # Writes and runs events.onnx in the export parity test.
+  "onnx",
+  "onnxruntime",
   "pre-commit",
   "pyright[nodejs]==1.1.408",
   "pytest",

@@ -1,0 +1,45 @@
+# @package _global_
+
+defaults:
+  - _self_
+  - override hydra/job_logging: stdout
+
+# Sample one split into a Lance dataset, one prediction row per source row.
+
+# Directory holding <split>.lance and stats.npz.
+dataset_root: ???
+# train | val | test
+split: test
+# Parameter spec the checkpoint was trained with.
+param_spec: surge_simple
+# Source Lance version; null reads the latest.
+source_version: null
+# Local checkpoint.
+ckpt_path: ???
+# New Lance dataset; an existing one is never overwritten.
+output_path: ???
+
+# null inherits the checkpoint's test_* settings and sample_method.
+sample_steps: null
+cfg_strength: null
+sketch_cfg_strength: null
+sample_method: null
+
+batch_size: 128
+# First N rows of the split; null predicts every row.
+limit: null
+# auto: cuda when available, else cpu.
+device: auto
+# fp32 | bf16; stored predictions are always float32.
+precision: fp32
+float32_matmul_precision: high
+# Seeds the sampling noise; with batch size and row selection it fixes every row.
+seed: 0
+# 0 loads in-process.
+num_workers: 0
+
+hydra:
+  # No run directory, no log file.
+  output_subdir: null
+  run:
+    dir: .

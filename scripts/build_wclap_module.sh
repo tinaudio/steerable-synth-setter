@@ -1,28 +1,19 @@
 #!/usr/bin/env bash
-# Rebuild the Surge XT 1.3.4 WCLAP module.wasm from pinned sources, twice, and compare
-# it with the digest render_wclap.py pins.
-#
-# This is the documented way to rebuild, not how the pinned module is obtained (that is
-# `make wclap-module`, from the release). The result is byte-different from the pinned
-# module and behaves the same: it differs in one embedded build path. Pinning a rebuilt
-# module instead means re-running the parity suite (tests/test_render_wclap.py).
+# Rebuild the WCLAP module.wasm from pinned sources, twice, and compare it with the
+# digest render_wclap.py pins. The pinned module itself comes from `make wclap-module`.
 #
 # Usage: scripts/build_wclap_module.sh OPENDAW_CHECKOUT [OUTPUT_DIR]
 #
-# The build inputs (build.sh, port/, patches/) are sound-match/surge-xt-webclap of the
-# openDAW fork at the commit render_wclap.py names (OPENDAW_FORK_COMMIT); that build.sh
-# pins Surge, open-webclap, JUCE and the emsdk version. They are taken with
-# `git archive`, so nothing uncommitted can enter the build.
+# OPENDAW_CHECKOUT is the openDAW fork; the build uses its committed files at
+# OPENDAW_FORK_COMMIT (render_wclap.py).
 #
-# Env: EMSDK (an installed emsdk of the version build.sh names; default ~/emsdk),
+# Env: EMSDK (installed emsdk of the pinned version; default ~/emsdk),
 #      WORK  (scratch directory, must not exist; default /tmp/wclap-module-build),
 #      JOBS  (parallel compile jobs; default 8).
-# The module embeds one absolute source path, so its bytes depend on WORK: two builds
-# at one WORK are identical, and builds at two WORK paths of equal length differ in
-# that path alone.
+# The module embeds an absolute source path, so its bytes depend on WORK.
 #
-# Writes OUTPUT_DIR (default wclap-build/): module.wasm, its LICENSE, NOTICES.md and
-# licenses/, and PROVENANCE.txt. Exits 0 on MATCH, 1 on MISMATCH, 2 when it refuses.
+# Writes OUTPUT_DIR (default wclap-build/). Exits 0 on MATCH, 1 on MISMATCH, 2 when it
+# refuses.
 set -euo pipefail
 
 if (( $# < 1 || $# > 2 )); then
@@ -75,8 +66,7 @@ readonly emsdk_found
 [[ "${emsdk_found}" == "${emsdk_wanted}" ]] \
   || refuse "${EMSDK_DIR} holds emsdk '${emsdk_found}', the build pins ${emsdk_wanted}"
 
-# Sources are fetched once at build.sh's pins; the second build compiles them again
-# from an empty build directory.
+# The second build recompiles from an empty build directory.
 for attempt in 1 2; do
   rm -rf "${WORK_DIR}/build/open-webclap/build"
   env WORK="${WORK_DIR}/build" EMSDK="${EMSDK_DIR}" JOBS="${JOBS}" OUT="${WORK_DIR}/bundle" \

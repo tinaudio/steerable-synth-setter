@@ -10,7 +10,6 @@ import pandas as pd
 import pytest
 import torch
 
-from synth_setter.render import RENDER_PROVENANCE_FILENAME
 from tests.conftest import PRESET_OVERRIDE, WCLAP_OVERRIDES, read_metrics
 
 pytestmark = pytest.mark.requires_surgepy
@@ -72,7 +71,6 @@ def test_probe_renders_and_scores_through_the_wclap_backend(
     _wait_for(probe_dir / "metrics" / "sketch_adherence.json")
 
     assert len(sorted((probe_dir / "audio").glob("sample_*/pred.wav"))) == 2
-    assert (probe_dir / "audio" / RENDER_PROVENANCE_FILENAME).is_file()
     aggregated = pd.read_csv(probe_dir / "metrics" / "aggregated_metrics.csv", index_col=0)
     assert bool(aggregated["mean"].map(math.isfinite).all())
 

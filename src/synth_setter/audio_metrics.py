@@ -12,20 +12,14 @@ Expects one directory per sample::
 and writes ``metrics.csv`` (one row per sample) and ``aggregated_metrics.csv`` (mean and
 standard deviation per metric). The metrics are:
 
-1. MSS: log-Mel multi-scale spectrogram, (10ms, 25ms, 100ms) windows, (5ms, 10ms, 50ms)
-   hops, (32, 64, 128) mels, hann window, L1 distance.
-2. wMFCC: dynamic time-warping cost between MFCCs (50ms window, 10ms hop, 128 mels), L1.
-3. SOT: spectral optimal transport, the per-frame Wasserstein-1 distance between
-   sum-normalised STFT magnitudes (50ms window, 20ms hop), averaged over frames.
-4. RMS: cosine similarity of RMS amplitude envelopes (50ms window, 25ms hop).
-5. MLDR: multi-scale loudness dynamic range (DiffVox, arXiv:2504.14735 eq. 14-15), the L1
-   distance of the log ratio between short- and long-window energy envelopes at
-   (50ms, 1s) and (100ms, 2s) integration times.
+1. MSS: L1 distance between log-Mel spectrograms at several scales.
+2. wMFCC: dynamic time-warping cost between MFCCs, L1.
+3. SOT: per-frame Wasserstein-1 distance between sum-normalised STFT magnitudes.
+4. RMS: cosine similarity of RMS amplitude envelopes.
+5. MLDR: multi-scale loudness dynamic range (DiffVox, arXiv:2504.14735 eq. 14-15).
 6. Stereo only: MLDR after an energy-preserving mid/side transform.
 
-Typical usage::
-
-    python -m synth_setter.audio_metrics audio/ metrics/ -w 2
+Usage: ``python -m synth_setter.audio_metrics audio/ metrics/ -w 2``
 """
 
 import argparse
@@ -53,8 +47,7 @@ AGGREGATED_METRICS_STATS: tuple[str, ...] = ("mean", "std")
 METRICS_FILENAME = "metrics.csv"
 AGGREGATED_METRICS_FILENAME = "aggregated_metrics.csv"
 
-# Renders are stored as 16-bit PCM and decoded on the symmetric full-scale convention
-# (32767 is 1.0, so -32768 is just below -1.0); every metric is defined on that scale.
+# 16-bit PCM decodes with 32767 as 1.0; every metric is defined on that scale.
 _PCM16_SUBTYPE = "PCM_16"
 _PCM16_DECODE_SCALE = np.float32(1.0) / np.float32(32767.0)
 
@@ -79,11 +72,11 @@ _RMS_WINDOW_MS = 50.0
 _RMS_HOP_MS = 25.0
 _RMS_ANALYSIS_LENGTHS_MS = (("frame_length", _RMS_WINDOW_MS), ("hop_length", _RMS_HOP_MS))
 
-# (short, long) integration times in ms: DiffVox's ``s_taus``/``l_taus`` for the MLDR loss.
+# (short, long) integration times in ms.
 LDR_SCALES_MS: tuple[tuple[float, float], ...] = ((50.0, 1000.0), (100.0, 2000.0))
-# Energy floor before the log, matching the reference implementation's ``clamp_min``.
+# Energy floor before the log.
 _LDR_ENERGY_FLOOR = 1e-8
-# Numerator used by torchcomp's ``ms2coef``.
+# Numerator of torchcomp's ``ms2coef``.
 _TORCHCOMP_MS_TO_COEF = 2200.0
 
 
@@ -121,8 +114,7 @@ def _validate_audio_pair(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Validate one channel-first real numeric audio pair.
 
-    Integer samples are widened to float64 without scaling; floating-point arrays retain
-    their dtype and values.
+    Integer samples are widened to float64 without scaling.
 
     :param target: Integer or floating-point audio shaped ``(channels, samples)``.
     :param pred: Integer or floating-point audio with exactly the same shape.
@@ -288,9 +280,6 @@ def compute_wmfcc(
 ) -> float:
     """Return wMFCC after joining channel and coefficient dimensions.
 
-    Multichannel DTW joins channel and coefficient dimensions; it does not downmix or
-    score channels independently.
-
     :param target: Target audio, shape ``(channels, samples)``.
     :param pred: Predicted audio with exactly the same shape.
     :param sample_rate: Finite positive sample rate in Hz.
@@ -350,7 +339,7 @@ def compute_sot(
     :param target: Target audio, shape ``(channels, samples)``.
     :param pred: Predicted audio with exactly the same shape.
     :param sample_rate: Finite positive sample rate in Hz.
-    :returns: Mean Wasserstein distance across frequency bins after downmixing.
+    :returns: Mean over frames of the Wasserstein-1 distance along frequency.
     """
     target, pred = _validate_audio_pair(target, pred)
     sample_rate = _normalize_sample_rate(sample_rate)
@@ -391,8 +380,7 @@ def compute_rms(
     target_norm = np.linalg.vector_norm(target_rms, axis=-1, ord=2)
     pred_norm = np.linalg.vector_norm(pred_rms, axis=-1, ord=2)
 
-    # A silent render would make the cosine 0/0 or unbounded; scoring it 0 returns the
-    # worst rating, so silence cannot be gamed into a higher score.
+    # A silent envelope makes the cosine 0/0; score it 0, the worst rating.
     denom = target_norm * pred_norm
     if float(denom) < 1e-12:
         log.warning(
@@ -421,12 +409,10 @@ def _one_pole_average(energy: np.ndarray, time_ms: float, sample_rate: float) ->
 def _loudness_dynamic_range(
     energy: np.ndarray, short_ms: float, long_ms: float, sample_rate: float
 ) -> np.ndarray:
-    """Return the per-sample log ratio of the short to the delayed long energy envelope.
+    """Return the per-sample log ratio of the short to the time-aligned long energy envelope.
 
-    The long envelope is advanced by half the integration-time gap (circularly, as the
-    reference implementation's ``roll`` does) so both envelopes centre on the same instant.
-    The roll is per row: DiffVox rolls the flattened tensor, which bleeds each channel's
-    tail into the next channel and departs from the paper's per-signal definition.
+    The long envelope is advanced, circularly and per row, by half the integration-time gap.
+    DiffVox rolls the flattened tensor instead, which bleeds each channel's tail into the next.
 
     :param energy: Floored squared signal, shape ``(rows, T)``.
     :param short_ms: Short integration time in ms.
@@ -446,8 +432,7 @@ def compute_mldr(
 ) -> float:
     """Return MLDR averaged over corresponding channels without downmixing.
 
-    Sums, over ``LDR_SCALES_MS``, the mean absolute difference of the two signals' log
-    short-to-long energy-envelope ratios (DiffVox eq. 15). Gain-invariant by construction.
+    Summed over ``LDR_SCALES_MS`` (DiffVox eq. 15). Gain-invariant.
 
     :param target: Target audio, shape ``(channels, samples)``.
     :param pred: Predicted audio with exactly the same shape.
@@ -557,13 +542,11 @@ def compute_metrics(sample_dirs: list[Path], output_dir: Path) -> Path:
 def _per_sample_metrics(sample_dirs: list[Path], work_dir: Path, num_workers: int) -> pd.DataFrame:
     """Run the parallel per-sample metrics pass and return the concatenated frame.
 
-    Per-worker CSVs are written to ``work_dir`` and left there beside the aggregate. The
-    frame is read back from them, so its values are the CSV-rounded ones.
+    The frame is read back from the per-worker CSVs, so its values are CSV-rounded.
 
     :param sample_dirs: Sample dirs to score (each must contain ``target.wav`` + ``pred.wav``).
     :param work_dir: Directory for per-worker ``metrics-<pid>.csv`` files.
-    :param num_workers: Process-pool width; capped to ``len(sample_dirs)`` to avoid
-        spawning idle processes.
+    :param num_workers: Process-pool width, capped at ``len(sample_dirs)``.
     :returns: Concatenated per-sample metrics frame.
     """
     effective_workers = min(num_workers, len(sample_dirs)) if sample_dirs else 1
@@ -634,9 +617,7 @@ def compute_audio_metrics(audio_dir: Path, output_dir: Path, num_workers: int) -
 def load_aggregated_metrics(csv_path: Path) -> dict[str, float]:
     """Flatten an aggregated-metrics CSV into ``{"<metric>_<stat>": value}``.
 
-    Reads the layout this module writes: metric names as rows and
-    :data:`AGGREGATED_METRICS_STATS` as columns. Keys are returned unprefixed;
-    namespacing them is the caller's policy.
+    Rows are metrics and columns :data:`AGGREGATED_METRICS_STATS`; keys are unprefixed.
 
     :param csv_path: Aggregated-metrics CSV to read.
     :returns: One entry per ``(metric, stat)`` cell.

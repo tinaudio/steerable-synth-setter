@@ -1,4 +1,4 @@
-"""TorchMetrics-based audio and parameter-space distance metrics."""
+"""Parameter-space distance metrics."""
 
 import re
 from collections import defaultdict
@@ -220,14 +220,8 @@ class NumberGroupOptimalAssignmentParamMSE(Metric):
 class BestSwapParamMSE(Metric):
     """MSE after the error-minimizing one-to-one swap of predicted and target scalars.
 
-    The optimistic bracket to plain ``param_mse``: invariant to every permutation
-    of parameter values — including sound-changing ones — so it is a floor, never
-    a quality verdict. Read the pair as bounds: ``param_mse`` is pessimistic
-    (penalizes sound-equivalent reorderings), this metric is optimistic (credits
-    non-equivalent ones); a widening gap over training tracks the model producing
-    right values in different arrangements. For squared error the optimal scalar
-    matching is sort-both-and-compare (rearrangement inequality), so no explicit
-    assignment is solved.
+    A lower bound on ``param_mse``, not a quality verdict: it is invariant to every
+    permutation of parameter values, including sound-changing ones.
     """
 
     def __init__(self) -> None:

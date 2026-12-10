@@ -550,8 +550,7 @@ def _resolve_base_ref(root: Path) -> str:
     elif github_base:
         candidates = [f"origin/{github_base}", "HEAD^1"]
     else:
-        # A local run freezes against the last commit, so the hook catches additions
-        # staged for the next one.
+        # Locally, freeze against the last commit to catch additions staged for the next.
         candidates = ["HEAD"]
     for candidate in candidates:
         result = _run_git(root, ["rev-parse", "--verify", f"{candidate}^{{commit}}"])

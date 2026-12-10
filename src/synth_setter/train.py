@@ -43,8 +43,7 @@ def _val_audio_probe(cfg: DictConfig) -> Callback | None:
     """
     if not OmegaConf.select(cfg, "training.val_audio_probe", default=False):
         return None
-    # A validation-hooked probe wired into a validation-disabled run would silently
-    # stage nothing forever.
+    # With validation off the probe would silently never run.
     if OmegaConf.select(cfg, "trainer.limit_val_batches") == 0:
         raise ValueError(
             "training.val_audio_probe=true requires validation to run, but "
@@ -71,11 +70,8 @@ def _val_audio_probe(cfg: DictConfig) -> Callback | None:
 def _completed_fit_survives_teardown(trainer: Trainer) -> Iterator[None]:
     """Keep a fit that reached its stopping condition from being failed by teardown.
 
-    Tearing a persistent worker down can abort after the fit loop is already done.
-    Lightning then resets the ``CombinedLoader``, and every later ``sized_len`` call
-    raises ``Please call `iter(combined_loader)` first.``, which replaces the worker
-    abort as the run's outcome. The training work is finished by then, so the failure is
-    logged with its root cause and the run continues.
+    A persistent-worker teardown abort after the fit loop is done is logged with its root
+    cause instead of failing the run.
 
     :param trainer: Trainer whose ``fit`` the caller is about to run.
     :yields: Control to the wrapped ``fit`` call.
@@ -99,11 +95,11 @@ def _completed_fit_survives_teardown(trainer: Trainer) -> Iterator[None]:
 def train(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
     """Train the model; test-set evaluation belongs to the eval entrypoint.
 
-    :param cfg: A DictConfig configuration composed by Hydra.
-    :return: A tuple with metrics and dict with all instantiated objects.
+    :param cfg: Hydra-composed config.
+    :return: ``(callback metrics, instantiated objects)``.
     :raises SystemExit: With status 143 after Lightning handles SIGTERM during fit.
     """
-    # Truthiness, not `is not None`: a seed of 0 leaves the run unseeded, as it always has.
+    # Truthiness on purpose: seed 0 leaves the run unseeded.
     if cfg.get("seed"):
         L.seed_everything(cfg.seed, workers=True)
 
@@ -155,7 +151,7 @@ def train(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
 def main(cfg: DictConfig) -> None:
     """Run the training entrypoint.
 
-    :param cfg: DictConfig configuration composed by Hydra.
+    :param cfg: Hydra-composed config.
     """
     log.info(f"Resolved config:\n{OmegaConf.to_yaml(cfg, resolve=True)}")
     torch.set_float32_matmul_precision(cfg.float32_matmul_precision)

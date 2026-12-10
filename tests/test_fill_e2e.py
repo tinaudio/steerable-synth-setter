@@ -95,7 +95,7 @@ def test_fill_killed_before_a_commit_resumes_without_duplicate_or_missing_rows(
     monkeypatch.setattr(fill_module, "_commit", die_on_second_commit)
     with pytest.raises(KeyboardInterrupt):
         fill(cfg)
-    # The second shard's fragment is on disk but unpublished: readers see whole shards only.
+    # The second shard is on disk but unpublished: readers see whole shards only.
     assert _column(cfg.out / "train.lance", "source_row").tolist() == list(range(SHARD_ROWS))
 
     monkeypatch.setattr(fill_module, "_commit", commit)

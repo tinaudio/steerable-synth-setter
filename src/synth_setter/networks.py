@@ -1,14 +1,13 @@
-"""The networks: an AST audio encoder, a DiT vector field, and their tokenizers.
+"""AST audio encoder, DiT vector field, and their tokenizers.
 
-Data flow for one training step::
+One training step::
 
-    mel (B, 2, 128, 401) --AudioSpectrogramTransformer--> conditioning (B, 8, 512)
-    params x_t (B, 92)   --LearntProjection.param_to_token--> 128 parameter tokens
-    sketch (B, C, 32)    --SketchControlTokens--> 32 control tokens     (sketch paths only)
-    [parameter tokens | control tokens] --8 x DiTransformerBlock(conditioning slot i, t)-->
-    parameter tokens     --LearntProjection.token_to_param--> velocity (B, 92)
+    mel        --AudioSpectrogramTransformer--> conditioning, one slot per field layer
+    params x_t --LearntProjection.param_to_token--> parameter tokens
+    sketch     --SketchControlTokens--> control tokens (sketch paths only)
+    [parameter tokens | control tokens] --DiTransformerBlock(slot i, t) per layer-->
+    parameter tokens --LearntProjection.token_to_param--> velocity
 
-The encoder emits one conditioning slot per vector-field layer, so
 ``AudioSpectrogramTransformer.n_conditioning_outputs`` must equal
 ``ApproxEquivTransformer.num_layers``.
 """
@@ -56,10 +55,7 @@ class PositionalEncoding(nn.Module):
 
 
 class PatchEmbed(nn.Module):
-    """Convolutional patch encoder like in ViT, with overlap from AST.
-
-    Difference is we zero pad up to next whole patch.
-    """
+    """ViT-style convolutional patch encoder with AST's overlap, zero-padded to whole patches."""
 
     def __init__(
         self,
@@ -69,13 +65,13 @@ class PatchEmbed(nn.Module):
         d_model: int,
         spec_shape: tuple[int, int] = (128, 401),
     ) -> None:
-        """Build overlapping patches over a mel-by-time input grid.
+        """Build the padding and patch projection.
 
-        :param patch_size: Square patch edge length.
-        :param stride: Patch step along both axes; must be smaller than ``patch_size``.
-        :param in_channels: Spectrogram channel count.
-        :param d_model: Output width of each patch token.
-        :param spec_shape: Mel-bin and time-frame counts.
+        :param patch_size: Square patch edge.
+        :param stride: Patch step on both axes; smaller than ``patch_size``.
+        :param in_channels: Spectrogram channels.
+        :param d_model: Patch-token width.
+        :param spec_shape: ``(mels, frames)`` input shape.
         """
         super().__init__()
         assert stride < patch_size, "Overlap must be less than patch size"
@@ -85,9 +81,8 @@ class PatchEmbed(nn.Module):
         mel_padding = (stride - (spec_shape[0] - patch_size)) % stride
         time_padding = (stride - (spec_shape[1] - patch_size)) % stride
 
-        # ZeroPad2d takes (left, right, top, bottom), with mel vertical and time horizontal,
-        # so this pads each axis by the OTHER axis's remainder. Existing checkpoints were
-        # trained with this token geometry; correcting it changes the architecture.
+        # ZeroPad2d order is (left, right, top, bottom): each axis gets the OTHER axis's
+        # remainder. Existing checkpoints depend on this geometry; do not correct it.
         self.pad = nn.ZeroPad2d((0, mel_padding, 0, time_padding))
         self.projection = nn.Conv2d(
             in_channels=in_channels,
@@ -99,8 +94,7 @@ class PatchEmbed(nn.Module):
         self.num_tokens = self._get_num_tokens(in_channels, spec_shape)
 
     def _get_num_tokens(self, in_channels: int, spec_shape: tuple[int, int]) -> int:
-        # The random probe is part of the seeded initialisation stream: every parameter
-        # initialised after it depends on this draw having happened.
+        # The probe consumes seeded RNG: every later initialisation depends on this draw.
         x = torch.randn(1, in_channels, *spec_shape, device=self.projection.weight.device)
         out_shape = self.projection(self.pad(x)).shape
         return math.prod(out_shape[-2:])
@@ -118,15 +112,7 @@ class PatchEmbed(nn.Module):
 
 
 class AudioSpectrogramTransformer(nn.Module):
-    """Pre-norm adaptation of the Audio Spectrogram Transformer (https://arxiv.org/abs/2104.01778).
-
-    Components:
-        1. patch split with overlap
-        2. linear token projection
-        3. class (embedding) tokens, one per conditioning output
-        4. transformer encoder
-        5. output linear projection
-    """
+    """Pre-norm Audio Spectrogram Transformer (https://arxiv.org/abs/2104.01778)."""
 
     def __init__(
         self,
@@ -139,16 +125,16 @@ class AudioSpectrogramTransformer(nn.Module):
         input_channels: int = 2,
         spec_shape: tuple[int, int] = (128, 401),
     ) -> None:
-        """Build the patch embed, positional encoding, class tokens, and encoder stack.
+        """Build the encoder.
 
-        :param d_model: Transformer width shared by tokens and outputs.
-        :param n_heads: Attention heads per encoder layer.
-        :param n_layers: Encoder layer count.
-        :param n_conditioning_outputs: Class tokens returned as the encoded output.
-        :param patch_size: Square spectrogram patch edge.
-        :param patch_stride: Overlapping patch stride.
+        :param d_model: Token and output width.
+        :param n_heads: Attention heads per layer.
+        :param n_layers: Encoder layers.
+        :param n_conditioning_outputs: Class tokens, returned as the conditioning slots.
+        :param patch_size: Square patch edge.
+        :param patch_stride: Patch step.
         :param input_channels: Spectrogram channels.
-        :param spec_shape: Mel-by-frames input shape.
+        :param spec_shape: ``(mels, frames)`` input shape.
         """
         super().__init__()
 
@@ -199,7 +185,6 @@ class AudioSpectrogramTransformer(nn.Module):
         for block in self.blocks:
             x = block(x)
 
-        # take just the embed tokens
         x = x[:, : self.embed_tokens.shape[1]]
         x = self.out_proj(x)
 
@@ -207,11 +192,10 @@ class AudioSpectrogramTransformer(nn.Module):
 
 
 class LearntProjection(nn.Module):
-    """Learnt soft-assignment between parameters and tokens.
+    """Learnt soft assignment between parameters and tokens.
 
-    Each scalar parameter is lifted to a vector by its own direction, passed through a shared
-    MLP, and mixed into ``num_tokens`` tokens by a learnt assignment matrix. Decoding reverses
-    the assignment and reads each parameter off its own output direction.
+    Each scalar parameter scales its own direction, passes through a shared MLP, and is mixed
+    into ``num_tokens`` tokens by an assignment matrix; decoding reverses this.
     """
 
     def __init__(self, d_model: int, num_params: int, num_tokens: int) -> None:
@@ -219,7 +203,7 @@ class LearntProjection(nn.Module):
 
         :param d_model: Token width.
         :param num_params: Parameter-vector width.
-        :param num_tokens: Parameter tokens the vector field attends over.
+        :param num_tokens: Parameter-token count.
         """
         super().__init__()
 
@@ -287,10 +271,10 @@ class DiTransformerBlock(nn.Module):
     """DiT-style transformer block: conditioning predicts scale, shift and gate per sublayer."""
 
     def __init__(self, d_model: int, conditioning_dim: int, num_heads: int, d_ff: int) -> None:
-        """Build the attention and feed-forward sublayers and their conditioning head.
+        """Build the block.
 
         :param d_model: Token width.
-        :param conditioning_dim: Width of the per-layer conditioning vector.
+        :param conditioning_dim: Conditioning width.
         :param num_heads: Attention heads.
         :param d_ff: Feed-forward hidden width.
         """
@@ -317,7 +301,7 @@ class DiTransformerBlock(nn.Module):
         nn.init.xavier_normal_(self.ff[-1].weight)
 
     def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        """Apply conditioned self-attention then a conditioned feed-forward.
+        """Apply conditioned self-attention, then a conditioned feed-forward.
 
         :param x: ``(batch, tokens, d_model)`` token sequence.
         :param z: ``(batch, conditioning_dim)`` conditioning for this layer.
@@ -341,10 +325,10 @@ class DiTransformerBlock(nn.Module):
 
 
 class SinusoidalEncoding(nn.Module):
-    """A sinusoidal encoding of scalar values centered around zero."""
+    """Sinusoidal encoding of a scalar."""
 
     def __init__(self, d_model: int) -> None:
-        """Build the geometric frequency basis.
+        """Build the frequency basis.
 
         :param d_model: Encoding width; half cosine, half sine.
         """
@@ -368,10 +352,10 @@ class SinusoidalEncoding(nn.Module):
 
 
 class ApproxEquivTransformer(nn.Module):
-    """Approximately equivariant transformer with DiT blocks and a parameter-token projection.
+    """DiT vector field over parameter tokens.
 
     Parameter tokens carry no positional encoding, so the field is permutation-equivariant over
-    them up to the learnt projection; that is the "approximately equivariant" in the name.
+    them up to the learnt projection.
     """
 
     def __init__(
@@ -384,15 +368,15 @@ class ApproxEquivTransformer(nn.Module):
         d_ff: int = 1024,
         projection_penalty: float = 0.0,
     ) -> None:
-        """Build the projected transformer vector field.
+        """Build the vector field.
 
-        :param projection: Bidirectional parameter-token projection.
-        :param num_layers: Number of conditioned transformer blocks.
-        :param d_model: Transformer token width.
+        :param projection: Parameter-token projection.
+        :param num_layers: Transformer blocks.
+        :param d_model: Token width.
         :param conditioning_dim: Input conditioning width.
-        :param num_heads: Attention heads per transformer block.
-        :param d_ff: Feed-forward width per transformer block.
-        :param projection_penalty: Multiplier on the projection's sparsity penalty.
+        :param num_heads: Attention heads per block.
+        :param d_ff: Feed-forward hidden width.
+        :param projection_penalty: Weight on the projection's sparsity penalty.
         """
         super().__init__()
 
@@ -420,22 +404,20 @@ class ApproxEquivTransformer(nn.Module):
         rate: float = 0.1,
         keep_mask: Bool[Tensor, _BATCH_SHAPE] | None = None,
     ) -> tuple[Float[Tensor, "batch slots dim"], Shaped[Tensor, _BATCH_SHAPE]]:
-        """Replace a random subset of conditioning rows with the CFG token.
+        """Replace dropped conditioning rows with the CFG token.
 
-        :param z: Per-layer conditioning rows.
+        :param z: Per-layer conditioning.
         :param rate: Per-row drop probability.
-        :param keep_mask: Optional positive row keep state supplied when the caller
-            coordinates content dropout with other conditioning streams; overrides ``rate``.
-        :returns: The conditioning after dropout, and the keep mask that produced it
-            (True = row kept its conditioning).
+        :param keep_mask: Row keep mask; when given, nothing is drawn and ``rate`` is unused.
+        :returns: Conditioning after dropout, and the keep mask (True = kept).
         """
         keep = torch.rand(z.shape[0], device=z.device) > rate if keep_mask is None else keep_mask
         return z.where(keep[:, None, None], self.cfg_dropout_token), keep
 
     def penalty(self) -> torch.Tensor:
-        """Return the weighted regulariser added to the training loss.
+        """Return the regulariser added to the training loss.
 
-        :returns: Scalar projection sparsity penalty.
+        :returns: Weighted projection sparsity penalty.
         """
         return self.projection.penalty() * self.projection_penalty
 
@@ -447,16 +429,15 @@ class ApproxEquivTransformer(nn.Module):
         *,
         control_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict the velocity with optional control-token context.
+        """Predict the velocity.
 
         :param x: ``(batch, num_params)`` parameter state.
         :param t: ``(batch, 1)`` flow time.
-        :param conditioning: Shared rank-2 or per-layer rank-3 conditioning;
-            ``None`` uses the CFG token.
-        :param control_tokens: Optional ``(batch, num_control_tokens, d_model)`` context
-            appended to the parameter-token sequence.
-        :returns: ``(batch, num_params)`` predictions projected only from
-            parameter tokens; control-token states are excluded.
+        :param conditioning: Shared rank-2 or per-layer rank-3 conditioning; ``None`` uses
+            the CFG token.
+        :param control_tokens: Optional ``(batch, num_control_tokens, d_model)`` tokens
+            appended to the sequence.
+        :returns: ``(batch, num_params)`` velocity, read from the parameter tokens only.
         """
         if conditioning is None:
             conditioning = self.cfg_dropout_token.expand(x.shape[0], -1)
@@ -474,8 +455,7 @@ class ApproxEquivTransformer(nn.Module):
         z = torch.cat((conditioning, t), dim=-1)
         z = self.conditioning_ffn(z)
 
-        # Control tokens join the sequence as in-context conditioning; they carry their own
-        # temporal encoding, and the parameter tokens stay position-free.
+        # Control tokens carry their own temporal encoding; parameter tokens stay position-free.
         if control_tokens is not None:
             x = torch.cat((x, control_tokens), dim=1)
 
@@ -486,13 +466,11 @@ class ApproxEquivTransformer(nn.Module):
 
 
 def make_sin_pos_enc(max_len: int, d_enc: int) -> torch.Tensor:
-    """Build a sinusoidal positional-encoding tensor.
+    """Build a sinusoidal positional encoding.
 
-    :param max_len: Maximum sequence length the encoding should cover.
-    :param d_enc: Dimensionality of the encoding; an odd width leaves the top band's
-        sine without a cosine partner.
-    :returns: A tensor of shape ``(1, max_len, d_enc)`` containing sin/cos positional
-        encodings interleaved across the feature dimension.
+    :param max_len: Positions covered.
+    :param d_enc: Encoding width.
+    :returns: ``(1, max_len, d_enc)`` encoding, sine and cosine interleaved.
     """
     pe = torch.zeros(max_len, d_enc)
     position = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
@@ -500,24 +478,20 @@ def make_sin_pos_enc(max_len: int, d_enc: int) -> torch.Tensor:
         torch.arange(0, d_enc, 2, dtype=torch.float32) * (-math.log(10000.0) / d_enc)
     )
     pe[:, 0::2] = torch.sin(position * div_term)
-    # An odd width has one fewer cosine column than sine, so the top band is sine-only.
+    # An odd width has one fewer cosine column than sine.
     if d_enc // 2:
         pe[:, 1::2] = torch.cos(position * div_term[: d_enc // 2])
     return pe.unsqueeze(0)
 
 
 class SketchControlTokens(nn.Module):
-    """Resample sketch controls to control tokens carrying a temporal PE.
+    """Turn sketch controls into control tokens with a temporal encoding.
 
-    Each control group is zeroed unless kept, pooled to ``num_control_tokens``
-    bins, and passed through a zero-initialized bias-free projection. Control
-    extraction and per-group projection follow FlashFoley/Sketch2Sound; the
-    concat-and-slice injection is U-ViT-style in-context conditioning. The fixed
-    temporal encoding stays on control tokens so parameter tokens remain
-    permutation-symmetric.
+    Each group is pooled to ``num_control_tokens`` frames, zeroed unless kept, and projected by
+    its own zero-initialised bias-free layer (after FlashFoley and Sketch2Sound).
 
     .. attribute :: positional_encoding
-        Fixed ``(1, num_control_tokens, d_model)`` sinusoidal temporal encoding buffer.
+        Fixed ``(1, num_control_tokens, d_model)`` sinusoidal encoding.
     """
 
     positional_encoding: torch.Tensor
@@ -529,11 +503,11 @@ class SketchControlTokens(nn.Module):
         num_control_tokens: int = 32,
         profile: SketchControlProfile = "music",
     ) -> None:
-        """Build the per-group projections and fixed temporal encoding.
+        """Build the per-group projections and the temporal encoding.
 
-        :param d_model: Vector-field token width the controls project into.
-        :param num_control_tokens: Control tokens retained along the time axis.
-        :param profile: Channel grouping contract.
+        :param d_model: Token width.
+        :param num_control_tokens: Control tokens along the time axis.
+        :param profile: Channel layout.
         """
         super().__init__()
         self.layout: SketchControlLayout = sketch_control_layout(profile)
@@ -541,8 +515,7 @@ class SketchControlTokens(nn.Module):
             group: nn.Linear(width, d_model, bias=False)
             for group, width in zip(self.layout.group_names, self.layout.group_widths, strict=True)
         }
-        # Zero projections make a freshly initialised sketch model identical to the
-        # baseline: controls only start to matter as these weights move.
+        # Zero projections: at initialisation the controls contribute nothing.
         for projection in projections.values():
             nn.init.zeros_(projection.weight)
         self.projections = nn.ModuleDict(projections)
@@ -550,10 +523,10 @@ class SketchControlTokens(nn.Module):
 
     @jaxtyped(typechecker=beartype)
     def unconditional(self, batch_size: int) -> Float[torch.Tensor, "batch tokens d_model"]:
-        """Return the PE-only control sequence used by the CFG unconditional branch.
+        """Return the encoding-only tokens of the CFG unconditional branch.
 
-        :param batch_size: Number of rows requiring unconditional tokens.
-        :returns: Expanded ``(batch_size, num_control_tokens, d_model)`` positional encoding.
+        :param batch_size: Rows.
+        :returns: ``(batch_size, num_control_tokens, d_model)`` positional encoding.
         """
         return self.positional_encoding.expand(batch_size, -1, -1)
 
@@ -565,10 +538,10 @@ class SketchControlTokens(nn.Module):
     ) -> Float[torch.Tensor, "batch tokens d_model"]:
         """Tokenize a sketch-control batch.
 
-        :param controls: Profile channels arranged as ``(batch, channels, frames)``.
-        :param keep: Positive per-group keep state in layout order.
+        :param controls: ``(batch, channels, frames)`` controls in profile order.
+        :param keep: Per-group keep mask in layout order (True = kept).
         :returns: Control tokens with the temporal encoding added.
-        :raises ValueError: Channel or group counts violate the profile.
+        :raises ValueError: The channel or group count does not match the profile.
         """
         if controls.shape[1] != self.layout.num_controls:
             raise ValueError(

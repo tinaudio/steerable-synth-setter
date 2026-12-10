@@ -1,29 +1,25 @@
 """The batch contract: Lance rows in, model-ready tensors out.
 
-The dataset is assumed present on disk as ``<dataset_root>/{train,val,test}.lance`` plus
-``<dataset_root>/stats.npz`` (mel ``mean`` and ``std``). Stored columns:
+``<dataset_root>`` holds ``{train,val,test}.lance`` and ``stats.npz`` (mel ``mean`` and
+``std``). Stored columns:
 
 - ``param_array``  ``(92,)`` synth parameters in ``[0, 1]``
 - ``mel_spec``     ``(2, 128, 401)`` log-mel spectrogram
 - ``sketch``       struct of ``loudness (32,)``, ``centroid (32,)``, ``pitch (384, 32)``
 - ``audio``        ``(2, 176400)`` waveform, read only for prediction
 
-Each batch the model sees is a dict::
+A model batch is a dict::
 
     mel          (B, 2, 128, 401)  standardised with stats.npz
     params       (B, 92)           rescaled to [-1, 1]
-    noise        (B, 92)           the flow's x0, drawn HERE, not in the model
+    noise        (B, 92)           the flow's x0, drawn here, not in the model
     sketch_ctrl  (B, 386 | 514, 32) or None
     audio        (B, 2, 176400) or None
 
-Two things happen in the loader that a reader would otherwise look for in the model:
-
-- **Noise and OT coupling.** The noise is drawn per batch from a per-worker generator and,
-  on the training split only, Hungarian-matched to the parameters (minibatch optimal
-  transport). So ``num_workers`` is part of the seed.
-- **The sketch-mel group reads no extra column.** It is the stored mel, standardised with
-  the same statistics as the encoder input, channel-averaged, and mean-pooled to the sketch
-  frame grid.
+- Noise comes from a per-worker generator, so ``num_workers`` is part of the seed. On the
+  training split it is Hungarian-matched to the parameters.
+- The sketch-mel group reads no extra column: it is the standardised mel, channel-averaged
+  and mean-pooled to the sketch frames.
 """
 
 from __future__ import annotations
@@ -72,17 +68,12 @@ _SHARD_SUFFIX = ".lance"
 type ModelBatch = dict[str, torch.Tensor | None]
 
 
-# --------------------------------------------------------------------------------------
-# Lance -> tensors
-# --------------------------------------------------------------------------------------
-
-
 def _column_to_tensor(array: pa.Array | pa.ChunkedArray, name: str) -> torch.Tensor:
-    """Convert one Arrow column to a writable tensor, keeping tensor inner shapes.
+    """Convert one Arrow column to a writable tensor.
 
     :param array: Column values for one batch.
     :param name: Column name, for error messages.
-    :returns: ``(rows, *inner_shape)`` tensor owning its memory.
+    :returns: Writable ``(rows, *inner_shape)`` tensor.
     :raises TypeError: The column type has no tensor representation.
     :raises ValueError: The column contains nulls.
     """
@@ -96,8 +87,7 @@ def _column_to_tensor(array: pa.Array | pa.ChunkedArray, name: str) -> torch.Ten
         values = array.flatten().to_numpy().reshape(len(array), array.type.list_size)
     else:
         raise TypeError(f"column {name!r} type {array.type} has no tensor representation")
-    # Arrow buffers are read-only; torch.from_numpy over a read-only view is
-    # undefined behavior on write, so copy unless numpy already owns the memory.
+    # Arrow buffers are read-only, and writing through torch.from_numpy over one is undefined.
     return torch.from_numpy(values if values.flags.writeable else values.copy())
 
 
@@ -108,7 +98,7 @@ def _expand_column(
 
     :param array: Column values for one batch.
     :param name: Column name; struct children append ``.child``.
-    :param out: Destination mapping receiving one tensor per leaf column.
+    :param out: Receives one tensor per leaf column.
     """
     if isinstance(array, pa.ChunkedArray):
         array = array.combine_chunks()
@@ -121,34 +111,25 @@ def _expand_column(
 
 
 class LanceMapDataset(SafeLanceDataset):
-    """Map-style dataset yielding dict-of-tensor batches from a Lance dataset.
-
-    Inherits ``SafeLanceDataset``'s worker-safe lazy open (each spawned worker
-    reopens its own handle) and swaps the ``to_pylist`` decode for a direct
-    Arrow-to-tensor conversion that keeps schema tensor shapes and dtypes.
-    """
+    """Map-style Lance dataset yielding dict-of-tensor batches with schema shapes and dtypes."""
 
     def __init__(
         self, uri: str | Path, *, columns: Sequence[str], version: int | None = None
     ) -> None:
-        """Open the dataset lazily for map-style access.
+        """Store what to read; the dataset opens on first access.
 
         :param uri: Dataset directory.
-        :param columns: Columns each item carries.
-        :param version: Dataset version every process reads; ``None`` reads the latest.
+        :param columns: Columns to read.
+        :param version: Dataset version to read; ``None`` reads the latest.
         """
         super().__init__(str(uri), dataset_options={} if version is None else {"version": version})
         self._columns = list(columns)
         self._opening_pid: int | None = None
 
     def __getitems__(self, indices: Sequence[int]) -> dict[str, torch.Tensor]:
-        """Fetch a batch of rows in one ``take`` call, already collated.
+        """Fetch a batch of rows as one column dict, already collated.
 
-        Returns the whole batch as one column dict rather than a list of per-row samples:
-        splitting rows out only for ``default_collate`` to re-stack them would copy every
-        column.
-
-        :param indices: Row indices, in the order the batch should carry them.
+        :param indices: Row indices, in batch order.
         :returns: One ``(len(indices), *inner_shape)`` tensor per column.
         """
         current_pid = os.getpid()
@@ -171,16 +152,11 @@ class LanceMapDataset(SafeLanceDataset):
         return {name: rows[0] for name, rows in self.__getitems__([idx]).items()}
 
 
-# --------------------------------------------------------------------------------------
-# Stored columns -> model batch
-# --------------------------------------------------------------------------------------
-
-
 def load_dataset_statistics(dataset_root: str | Path) -> tuple[np.ndarray, np.ndarray]:
-    """Load and validate the mel statistics stored in the dataset root.
+    """Load and validate the dataset's mel statistics.
 
     :param dataset_root: Directory containing ``stats.npz``.
-    :returns: Broadcasting ``(mean, std)`` arrays.
+    :returns: ``(mean, std)`` arrays.
     :raises FileNotFoundError: If ``stats.npz`` is missing.
     :raises ValueError: If values are non-finite or standard deviations are not positive.
     """
@@ -216,15 +192,12 @@ def _hungarian_match(noise: torch.Tensor, params: torch.Tensor) -> tuple[np.ndar
 def _mel_sketch_group(
     mel: np.ndarray, mean: np.ndarray, std: np.ndarray, frames: int
 ) -> np.ndarray:
-    """Derive the ``mel`` sketch group from stored mel rows.
-
-    The mel is standardised exactly as the AST input is (same statistics), averaged over
-    channels, and mean-pooled onto the sketch grid, so the group is in the model's own mel units.
+    """Derive the ``mel`` sketch group: standardised, channel-averaged, mean-pooled mel.
 
     :param mel: ``(B, channels, MEL_SKETCH_CONTROLS, mel frames)`` stored mel rows.
-    :param mean: Mel mean to subtract.
-    :param std: Mel standard deviation to divide by.
-    :param frames: Frame count of the sketch struct children.
+    :param mean: Mel mean.
+    :param std: Mel standard deviation.
+    :param frames: Sketch frame count.
     :returns: ``(B, MEL_SKETCH_CONTROLS, frames)`` float32 block.
     """
     mel = (mel - mean) / std
@@ -236,10 +209,10 @@ def _mel_sketch_group(
 
 
 def _validation_error(raw: dict[str, np.ndarray]) -> str | None:
-    """Return the first stored-value contract violation, if any.
+    """Return the first non-finite or out-of-range stored value, if any.
 
     :param raw: Stored columns, plus the stacked ``sketch_ctrl`` when configured.
-    :returns: Validation message, or ``None`` when every stored value is valid.
+    :returns: Error message, or ``None`` when every value is valid.
     """
     for column in ("param_array", "mel_spec", SKETCH_CTRL_FIELD, "audio"):
         array = raw.get(column)
@@ -276,14 +249,14 @@ def prepare_batch(
 
     :param raw: Stored columns ``param_array``, ``mel_spec``, optional ``audio``, and the
         stacked ``sketch_ctrl`` when a sketch is configured.
-    :param mean: Mel mean to subtract.
+    :param mean: Mel mean.
     :param std: Mel standard deviation.
     :param ot: Whether to Hungarian-match noise to parameters.
     :param generator: RNG for the noise draw.
-    :param sketch_pitch_zero_threshold: Zero-bin ``sketch_ctrl`` pitch activations below
-        this value, or ``None`` to skip.
-    :returns: Model batch with float32 contiguous tensors and ``None`` for unread modalities.
-    :raises ValueError: If stored or transformed values violate the numeric contract.
+    :param sketch_pitch_zero_threshold: Pitch activations below this are zeroed; ``None``
+        skips.
+    :returns: Float32 contiguous tensors, ``None`` for unread modalities.
+    :raises ValueError: A stored or normalised value is non-finite or out of range.
     """
     validation_error = _validation_error(raw)
     if validation_error is not None:
@@ -305,8 +278,7 @@ def prepare_batch(
     if sketch_raw is not None:
         sketch = torch.from_numpy(sketch_raw).to(dtype=torch.float32)
         if sketch_pitch_zero_threshold is not None:
-            # Clone: from_numpy shares storage, and binning must not mutate the
-            # caller's stored batch.
+            # Clone: from_numpy shares storage with the caller's batch.
             sketch = sketch.clone()
             pitch = sketch[:, SKETCH_PITCH_SLICE]
             sketch[:, SKETCH_PITCH_SLICE] = pitch.where(pitch >= sketch_pitch_zero_threshold, 0.0)
@@ -334,7 +306,7 @@ def prepare_batch(
 
 
 class PrepareBatchCollate:
-    """Transform pre-collated Lance columns with a process-local noise RNG."""
+    """Collate stored Lance columns into a model batch, with a per-process noise RNG."""
 
     def __init__(
         self,
@@ -344,13 +316,12 @@ class PrepareBatchCollate:
         ot: bool,
         sketch: SketchControlSpec | None,
     ) -> None:
-        """Configure model-batch transformation semantics.
+        """Store the batch settings and draw the noise seed.
 
         :param mean: Mel mean.
         :param std: Mel standard deviation.
         :param ot: Whether to Hungarian-match noise to parameters.
-        :param sketch: Sketch spec whose stored struct children are reassembled into
-            ``sketch_ctrl``, or ``None`` on the baseline path.
+        :param sketch: Sketch spec, or ``None`` on the baseline path.
         """
         self.mean = mean
         self.std = std
@@ -362,22 +333,21 @@ class PrepareBatchCollate:
         self.sketch_pitch_zero_threshold = (
             sketch.pitch_zero_threshold if sketch is not None else None
         )
-        # Drawn from the global RNG at construction, so each split's noise stream follows
-        # from the run seed and the order the splits are built in.
+        # Drawn from the global RNG: the noise depends on the run seed and split build order.
         self._seed = int(torch.randint(_SEED_BOUND, (1,)).item())
         self._generator: torch.Generator | None = None
 
     def __getstate__(self) -> dict[str, object]:
-        """Drop the process-local generator before worker serialization.
+        """Drop the generator before pickling to a worker.
 
-        :returns: Pickle state with a lazily recreated generator.
+        :returns: Pickle state without the generator.
         """
         state = self.__dict__.copy()
         state["_generator"] = None
         return state
 
     def _live_generator(self) -> torch.Generator:
-        """Return this process's lazily seeded noise generator.
+        """Return this process's noise generator, seeding it on first use.
 
         :returns: Generator seeded per worker, or from the collate's own seed in-process.
         """
@@ -390,9 +360,9 @@ class PrepareBatchCollate:
         return generator
 
     def _stack_sketch(self, raw: dict[str, np.ndarray]) -> np.ndarray:
-        """Reassemble the stored struct children into the ``(B, channels, frames)`` stack.
+        """Stack the stored sketch children into ``(B, channels, frames)``.
 
-        :param raw: Stored columns; the sketch struct's dotted children are consumed.
+        :param raw: Stored columns; the sketch children are removed from it.
         :returns: Control stack in the profile's channel order.
         """
         prefix = f"{self.sketch_column}."
@@ -417,10 +387,10 @@ class PrepareBatchCollate:
         return np.concatenate(groups, axis=1)
 
     def __call__(self, batch: object) -> ModelBatch:
-        """Convert stored Lance columns to the model batch contract.
+        """Convert stored Lance columns to a model batch.
 
-        :param batch: Pre-collated stored columns from :class:`LanceMapDataset`.
-        :returns: Float32 model batch with generated noise.
+        :param batch: Column dict from :class:`LanceMapDataset`.
+        :returns: Model batch.
         """
         columns = cast(dict[str, torch.Tensor], batch)
         raw = {name: tensor.numpy() for name, tensor in columns.items()}
@@ -436,17 +406,12 @@ class PrepareBatchCollate:
         )
 
 
-# --------------------------------------------------------------------------------------
-# Schema checks
-# --------------------------------------------------------------------------------------
-
-
 def _fixed_shape(field: pa.Field) -> tuple[int, ...]:
-    """Return a tensor-like field's fixed per-row shape.
+    """Return a field's fixed per-row shape.
 
-    :param field: Arrow field expected to hold fixed-shape floating-point rows.
-    :returns: Fixed per-row shape.
-    :raises TypeError: If storage is variable-length, non-tensor, or non-floating.
+    :param field: Arrow field holding fixed-shape floating-point rows.
+    :returns: Per-row shape.
+    :raises TypeError: The field is not a fixed-shape floating-point column.
     """
     field_type = field.type
     if isinstance(field_type, pa.FixedShapeTensorType):
@@ -467,14 +432,13 @@ def _fixed_shape(field: pa.Field) -> tuple[int, ...]:
 
 
 def _validate_sketch_column(shard_path: Path, sketch: SketchControlSpec) -> None:
-    """Validate one Lance split against the nested sketch storage layout.
+    """Validate one Lance split's sketch column; values are checked on the first row only.
 
-    :param shard_path: Lance dataset selected for a Lightning split.
-    :param sketch: Configured sketch-control spec.
-    :raises KeyError: If the configured struct column, or ``mel_spec`` when the profile
-        needs it, is absent.
-    :raises ValueError: If the column is not a struct, a child is missing or mis-shaped,
-        the split is empty, or its first row is non-finite or out of range.
+    :param shard_path: Lance dataset of one split.
+    :param sketch: Sketch-control spec.
+    :raises KeyError: The sketch column, or ``mel_spec`` when the profile needs it, is absent.
+    :raises ValueError: The column is not a struct, a child is missing or mis-shaped, the
+        split is empty, or its first row is non-finite or out of range.
     """
     dataset = lance.dataset(str(shard_path))
     column_index = dataset.schema.get_field_index(sketch.column)
@@ -534,13 +498,8 @@ def _validate_sketch_column(shard_path: Path, sketch: SketchControlSpec) -> None
             )
 
 
-# --------------------------------------------------------------------------------------
-# DataModule
-# --------------------------------------------------------------------------------------
-
-
 class LanceVSTDataModule(LightningDataModule):
-    """Read the train/val/test Lance splits through sample-indexed map semantics."""
+    """Serve the train, val and test Lance splits as model batches."""
 
     _ALL_SPLITS = ("train", "val", "test", "predict")
     _STAGE_SPLITS = {
@@ -567,26 +526,22 @@ class LanceVSTDataModule(LightningDataModule):
     ) -> None:
         """Store loader configuration; nothing is opened until :meth:`setup`.
 
-        :param dataset_root: Local directory holding the per-split Lance datasets and
-            ``stats.npz``.
-        :param batch_size: Samples per model batch.
-        :param ot: Whether training batches use optimal-transport matching.
-        :param num_workers: Worker processes for training, test, and prediction loaders.
-        :param val_num_workers: Worker processes for the validation loader.
-        :param sketch: Optional sketch-control spec adding its stored column to every
-            split's read set.
-        :param pin_memory: Whether dataloaders pin returned tensors.
-        :param persistent_workers: Whether positive worker counts persist between iterators.
+        :param dataset_root: Local directory holding the split datasets and ``stats.npz``.
+        :param batch_size: Rows per batch.
+        :param ot: Whether training batches are Hungarian-matched.
+        :param num_workers: Workers for the training, test and prediction loaders.
+        :param val_num_workers: Workers for the validation loader.
+        :param sketch: Sketch-control spec, or ``None`` on the baseline path.
+        :param pin_memory: Whether loaders pin tensors.
+        :param persistent_workers: Whether workers persist between iterators.
         :param prefetch_factor: Batches prefetched per worker; ``None`` keeps PyTorch's
             default, and in-process loading ignores it.
         :param live_train: Reopen the train split at its latest version on every
-            :meth:`train_dataloader` call, for a dataset ``synth-setter-fill`` is still
-            committing to. Needs ``trainer.reload_dataloaders_every_n_epochs=1``.
-        :param live_train_min_rows: Fewest train rows a live epoch may start on. A run that
-            starts on one 10,000-row shard re-reads it for whole epochs; the default is a
-            tenth of the 2M-row dataset.
-        :raises ValueError: ``live_train`` is combined with ``persistent_workers``, whose
-            workers would keep reading the version they first opened.
+            :meth:`train_dataloader` call. Needs
+            ``trainer.reload_dataloaders_every_n_epochs=1``.
+        :param live_train_min_rows: Fewest train rows a live epoch may start on.
+        :raises ValueError: ``live_train`` with ``persistent_workers``, whose workers keep
+            the version they first opened.
         """
         super().__init__()
         if live_train and persistent_workers:
@@ -607,10 +562,10 @@ class LanceVSTDataModule(LightningDataModule):
         self._setup_stage: str | None = None
 
     def _columns(self, *, read_audio: bool) -> list[str]:
-        """Derive the stored columns one split reads.
+        """Return the stored columns one split reads.
 
-        :param read_audio: Whether the split additionally serves prediction audio.
-        :returns: Column projection.
+        :param read_audio: Whether to read ``audio`` as well.
+        :returns: Column names.
         """
         columns = ["param_array", "mel_spec"]
         if self.sketch_controls is not None:
@@ -620,9 +575,9 @@ class LanceVSTDataModule(LightningDataModule):
         return columns
 
     def setup(self, stage: str | None = None) -> None:
-        """Build the sample-indexed splits required by a Lightning stage.
+        """Build the splits a Lightning stage needs.
 
-        :param stage: Lightning stage hint; ``None`` builds every split.
+        :param stage: Lightning stage; ``None`` builds every split.
         """
         split_names = (
             self._ALL_SPLITS if stage is None else self._STAGE_SPLITS.get(stage, self._ALL_SPLITS)
@@ -652,16 +607,13 @@ class LanceVSTDataModule(LightningDataModule):
         self._setup_stage = stage
 
     def _dataloader(self, split: str, *, shuffle: bool, drop_last: bool) -> DataLoader:
-        """Build one map-style dataloader.
+        """Build one split's dataloader.
 
-        Worker processes use Lance's ``get_safe_loader`` (spawn context: Lance datasets
-        are not fork-safe).
-
-        :param split: Split key created by :meth:`setup`.
-        :param shuffle: Whether to randomize sample order.
-        :param drop_last: Whether to discard a ragged final batch.
-        :returns: Dataloader yielding model-ready batches.
-        :raises RuntimeError: If :meth:`setup` did not build the requested split.
+        :param split: Split built by :meth:`setup`.
+        :param shuffle: Whether to shuffle rows.
+        :param drop_last: Whether to drop a short final batch.
+        :returns: Dataloader yielding model batches.
+        :raises RuntimeError: :meth:`setup` did not build the split.
         """
         if split not in self._datasets:
             raise RuntimeError(
@@ -678,8 +630,7 @@ class LanceVSTDataModule(LightningDataModule):
             "persistent_workers": self.persistent_workers and num_workers > 0,
         }
         if num_workers == 0:
-            # In-process loading needs plain DataLoader; get_safe_loader requires workers,
-            # and PyTorch forbids prefetch_factor without them.
+            # get_safe_loader requires workers, and PyTorch forbids prefetch_factor without them.
             return DataLoader(self._datasets[split], **common)
         return get_safe_loader(
             self._datasets[split],
@@ -689,16 +640,16 @@ class LanceVSTDataModule(LightningDataModule):
         )
 
     def train_dataloader(self) -> DataLoader:
-        """Return the shuffled training loader with ragged tails dropped.
+        """Return the shuffled training loader; a short final batch is dropped.
 
-        :returns: Sample-indexed training dataloader.
+        :returns: Training dataloader.
         """
         if self.live_train:
             self._reopen_live_train()
         return self._dataloader("train", shuffle=True, drop_last=True)
 
     def _reopen_live_train(self) -> None:
-        """Pin the train split to its latest committed version and record what was read.
+        """Pin the train split to its latest version and record the version and row count.
 
         :raises ValueError: The split holds fewer than ``live_train_min_rows`` rows.
         """
@@ -726,30 +677,30 @@ class LanceVSTDataModule(LightningDataModule):
                 handle.write(json.dumps(record) + "\n")
 
     def val_dataloader(self) -> DataLoader:
-        """Return the ordered validation loader, retaining a ragged tail.
+        """Return the ordered validation loader.
 
-        :returns: Sample-indexed validation dataloader.
+        :returns: Validation dataloader.
         """
         return self._dataloader("val", shuffle=False, drop_last=False)
 
     def test_dataloader(self) -> DataLoader:
-        """Return the ordered test loader, retaining a ragged tail.
+        """Return the ordered test loader.
 
-        :returns: Sample-indexed test dataloader.
+        :returns: Test dataloader.
         """
         return self._dataloader("test", shuffle=False, drop_last=False)
 
     def predict_dataloader(self) -> DataLoader:
-        """Return the ordered prediction loader including source audio.
+        """Return the ordered prediction loader, which also reads audio.
 
-        :returns: Sample-indexed prediction dataloader.
+        :returns: Prediction dataloader.
         """
         return self._dataloader("predict", shuffle=False, drop_last=False)
 
     def teardown(self, stage: str | None = None) -> None:
-        """Release references to process-local Lance datasets.
+        """Release every split's dataset.
 
-        :param stage: Lightning stage hint; all splits are released together.
+        :param stage: Unused.
         """
         del stage
         self._datasets, self._collates = {}, {}

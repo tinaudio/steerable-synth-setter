@@ -1,17 +1,13 @@
 # @package _global_
 
-# Every hyperparameter of the three experiments, in one file. The experiments
-# (configs/experiment/{baseline,sketch,sketch_mel}.yaml) differ from this file only in
-# `model.sketch_controls` and `run_name`.
-#
-#   synth-setter-train experiment=sketch_mel datamodule.dataset_root=/path/to/dataset
+# Hyperparameters shared by every experiment; configs/experiment/ holds the differences.
 
 defaults:
   - _self_
   - logger: csv # or `logger=wandb`
   - hydra: default
   - experiment: null
-  # debug=smoke shrinks the run to a CPU-sized model for the end-to-end tests
+  # debug=smoke: CPU-sized model for the tests
   - debug: null
 
 task_name: train
@@ -22,10 +18,10 @@ tags:
   - ${experiment_name}
   - ${run_name}
 
-# A seed of 0 or null skips seeding entirely.
+# 0 or null skips seeding.
 seed: 3407
 train: true
-# Lightning checkpoint to resume from.
+# Checkpoint to resume from.
 ckpt_path: null
 float32_matmul_precision: high
 
@@ -39,21 +35,20 @@ datamodule:
   # Directory holding train.lance, val.lance, test.lance and stats.npz.
   dataset_root: ???
   batch_size: 128
-  # Minibatch optimal-transport coupling of noise to parameters (training split only).
+  # Minibatch OT coupling of noise to parameters, training split only.
   ot: true
-  # One key drives both sides, so the loader and the model cannot disagree.
+  # Loader and model must agree.
   sketch: ${model.sketch_controls}
-  # Train, test, and predict worker count; size against host RAM, not cores. Noise is
-  # drawn per worker, so this value is part of the seed.
+  # Train, test and predict workers. Noise is drawn per worker: part of the seed.
   num_workers: 4
-  # Validation is intentionally in-process to avoid a second worker pool.
+  # In-process, to avoid a second worker pool.
   val_num_workers: 0
   persistent_workers: true
   prefetch_factor: null
-  # Train while `synth-setter-fill` is still committing: reopen the train split every
-  # epoch. Needs persistent_workers=false and +trainer.reload_dataloaders_every_n_epochs=1.
+  # Reopen the train split every epoch, for a dataset still being filled. Needs
+  # persistent_workers=false and +trainer.reload_dataloaders_every_n_epochs=1.
   live_train: false
-  # A live epoch refuses to start on fewer train rows than this.
+  # A live epoch refuses to start on fewer train rows.
   live_train_min_rows: 200_000
 
 model:
@@ -99,24 +94,22 @@ model:
   # Encoded width of the surge_simple parameter spec.
   num_params: 92
 
-  # THE experiment switch. null = baseline; see configs/experiment/.
+  # The experiment switch; null is the baseline.
   sketch_controls: null
 
-  # Classifier-free-guidance dropout. Without a sketch, only cfg_dropout_rate applies.
-  # With one, content and each sketch group drop independently, and
-  # all_conditioning_dropout_rate drops everything at once.
+  # CFG dropout. Without a sketch only cfg_dropout_rate applies; with one, content and each
+  # sketch group drop independently and all_conditioning_dropout_rate drops everything.
   cfg_dropout_rate: 0.1
   sketch_dropout_rate: 0.1
   all_conditioning_dropout_rate: 0.1
 
-  # sampling
   validation_sample_steps: 50
   validation_cfg_strength: 2.0
   validation_sketch_cfg_strength: ${model.validation_cfg_strength}
   test_sample_steps: 200
   test_cfg_strength: 2.0
   test_sketch_cfg_strength: ${model.test_cfg_strength}
-  # rk4 | euler. A step costs four field evaluations with rk4, one with euler.
+  # rk4 | euler
   sample_method: rk4
 
   compile: true
@@ -128,15 +121,14 @@ trainer:
   devices: 1
   precision: bf16-mixed
   gradient_clip_val: 0.5
-  # The cosine schedule reads T_max from max_steps.
+  # Also the cosine schedule's T_max.
   min_steps: 2_000_000
   max_steps: 2_000_000
   log_every_n_steps: 100
   check_val_every_n_epoch: null
-  # Validation draws its sampling noise from the global RNG, so this cadence is part of
-  # the training seed: changing it changes the noise training sees afterwards.
+  # Validation draws sampling noise from the global RNG: part of the training seed.
   val_check_interval: 10_000
-  # The batch limit applies per rank.
+  # Per rank.
   limit_val_batches: 20
   deterministic: false
 
@@ -161,24 +153,23 @@ callbacks:
     _target_: lightning.pytorch.callbacks.RichProgressBar
 
 training:
-  # Render a handful of validation predictions with SurgePy after each validation and
-  # log audio similarity and sketch adherence. Renders are written under
-  # ${paths.output_dir}/val_audio_probe.
+  # Render validation predictions after each validation and log val_audio/*.
   val_audio_probe: true
-  # Samples taken from the first val batch; each costs two renders.
+  # Taken from the first val batch; two renders each.
   val_audio_probe_samples: 5
 
-# SurgePy render settings used by the probe and by eval.
+# Render settings for the probe and eval.
 render:
-  # surgepy | wclap. wclap renders through the Surge XT WCLAP hosted by openDAW's bridge in
-  # a Node process (README, "WCLAP render backend"). The WCLAP has no file access: a patch
-  # needing wavetables or factory content renders wrong.
+  # Parameter spec that decodes the rendered rows.
+  param_spec: surge_simple
+  # surgepy | wclap. The WCLAP has no file access: a patch needing wavetables or factory
+  # content renders wrong.
   backend: surgepy
   wclap:
-    # The golden bundle's module.wasm, written by `make wclap-module`.
+    # Written by `make wclap-module`.
     module_path: wclap/module.wasm
     node_path: node
-    # Seeds the clock and random bytes the plugin reads, per render; null is the real ones.
+    # Seeds the plugin's clock and random bytes per render; null uses the real ones.
     seed: 0
   plugin_state_path: presets/surge-simple.fxp
   synth_version: 1.3.master.f7b97c68

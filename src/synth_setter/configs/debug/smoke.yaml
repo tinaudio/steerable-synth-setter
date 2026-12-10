@@ -1,14 +1,13 @@
 # @package _global_
 
-# CPU-sized run for the end-to-end tests: the production data shapes and code paths with a
-# model small enough to train in seconds. Not a recipe for real experiments.
+# CPU-sized run for the tests. Not a recipe for real experiments.
 
 model:
   encoder:
     d_model: 64
     n_heads: 4
     n_layers: 2
-    # Near-non-overlapping patches cut the encoder's token count by more than half.
+    # Fewer encoder tokens.
     patch_stride: 15
   vector_field:
     projection:
@@ -17,7 +16,7 @@ model:
     d_model: 64
     num_heads: 4
     d_ff: 64
-  # A hundred times the production rate, so a few hundred steps show real learning.
+  # High, so a few hundred steps show learning.
   optimizer:
     lr: 1e-2
   validation_sample_steps: 4

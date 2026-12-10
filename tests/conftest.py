@@ -18,10 +18,9 @@ from tests.fixture import write_dataset
 
 PATHS = ("baseline", "sketch", "sketch_mel")
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# The config names the preset relative to the repo root; tests run from anywhere.
+# The config names the preset relative to the repo root.
 PRESET_OVERRIDE = f"render.plugin_state_path={REPO_ROOT / 'presets' / 'surge-simple.fxp'}"
-# What the wclap tests render with: the golden module.wasm (`make wclap-module`), the
-# openDAW bridge bundle (`make wclap-bridge`) and Node.js.
+# The wclap tests need module.wasm (`make wclap-module`), the bridge (`make wclap-bridge`), Node.
 WCLAP_MODULE = os.environ.get(
     "SYNTH_SETTER_WCLAP_MODULE", str(REPO_ROOT / "wclap" / "module.wasm")
 )
@@ -31,11 +30,10 @@ WCLAP_OVERRIDES = (
     f"render.wclap.module_path={WCLAP_MODULE}",
     f"render.wclap.node_path={NODE}",
 )
-# Set in CI, where a machine without Node or the module is a broken job, not a skip.
+# Set in CI: an unavailable wclap backend fails instead of skipping.
 _REQUIRE_WCLAP_ENV = "SYNTH_SETTER_REQUIRE_WCLAP"
 
-# The tiny model gains nothing from more threads, and an unbounded pool oversubscribes
-# shared runners.
+# An unbounded pool oversubscribes shared runners.
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 
 
@@ -84,7 +82,7 @@ def dataset_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def compose_cfg(config_name: str, output_dir: Path, overrides: Sequence[str]) -> DictConfig:
-    """Compose an entrypoint config the way the CLI would, with a pinned output directory.
+    """Compose an entrypoint config as the CLI would, with a pinned output directory.
 
     :param config_name: ``train`` or ``eval``.
     :param output_dir: Run directory standing in for Hydra's runtime output dir.

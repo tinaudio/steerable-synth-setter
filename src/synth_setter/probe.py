@@ -1,14 +1,8 @@
 """Render a handful of validation predictions off the training loop and score how they sound.
 
-``val/param_mse`` says nothing about how a prediction *sounds*, and rendering the whole
-split through Surge is far too slow to sit in the validation loop. The probe stages the
-first validation batch's leading samples under ``<probe_root>/step-<global_step>/``,
-renders and scores them on a worker thread, and logs the result as ``val_audio/*`` at the
-next validation. Every stage on that thread waits on a child process, so the training
-step never contends for the GIL, shares no random state with a stage, and survives a
-native crash in one.
-
-A probe directory holds::
+The first validation batch's leading samples are staged under
+``<probe_root>/step-<global_step>/``, rendered and scored in child processes, and logged as
+``val_audio/*`` at the next validation. A probe directory holds::
 
     step-<global_step>/
         predictions/   pred-0.pt, target-params-0.pt, sketch-targets-0.pt, sketch-meta.json
@@ -16,12 +10,6 @@ A probe directory holds::
         metrics/       metrics.csv, aggregated_metrics.csv, sketch_adherence.json
         mismatched/    the same three directories for rows re-sampled under another row's
                        sketch (sketch models only)
-
-Typical usage::
-
-    probe = build_val_audio_probe(probe_root=run_dir / "val_audio_probe", settings=render,
-                                  num_samples=5)
-    trainer = Trainer(callbacks=[probe])
 """
 
 from __future__ import annotations
@@ -59,20 +47,18 @@ RENDER_MODULE = "synth_setter.render"
 AUDIO_METRICS_MODULE = "synth_setter.audio_metrics"
 _SKETCH_ADHERENCE_MODULE = "synth_setter.sketch_adherence"
 
-# Stage budgets scale with sample count so a slow render host cannot spuriously trip them.
+# Stage timeouts: a fixed overhead plus a per-sample term.
 RENDER_TIMEOUT_OVERHEAD_SECONDS = 300.0
 RENDER_TIMEOUT_PER_SAMPLE_SECONDS = 60.0
 METRICS_TIMEOUT_OVERHEAD_SECONDS = 180.0
 METRICS_TIMEOUT_PER_SAMPLE_SECONDS = 30.0
 
-# Cap on the captured-stderr tail a failed stage surfaces in one log record.
+# Characters of a failed stage's stderr kept in one log record.
 _STDERR_TAIL_CHARS = 2000
 
 MISMATCHED_DIRNAME = "mismatched"
 
-# Sketch-aware probes log every metric twice: under the flat key, and under
-# ``val_audio/<condition>/<measure>``, which separates which sketch the model was given
-# from what is measured.
+# Sketch-aware probes also log each metric under ``val_audio/<condition>/<measure>``.
 _CONDITION_NAMESPACES = {
     "": "own_sketch",
     MISMATCHED_DIRNAME: "swapped_sketch",
@@ -90,12 +76,6 @@ def scaled_timeout(
 ) -> float:
     """Wall-clock timeout for a child whose runtime grows with ``num_samples``.
 
-    Cost is modelled as a fixed ``overhead_seconds`` (import, model load) plus
-    ``per_sample_seconds`` per item, the per-item term divided across ``workers`` that
-    process items concurrently. Scaling the per-item term rather than fixing a flat ceiling
-    keeps a larger set from tripping a spurious ``TimeoutExpired``; the constant term still
-    fails a true startup hang fast at small ``num_samples``.
-
     :param num_samples: Item count the child will process; must be >= 0.
     :param workers: Concurrent workers the child fans items across; must be >= 1.
     :param overhead_seconds: Fixed cost independent of ``num_samples``; must be >= 0.
@@ -111,7 +91,7 @@ def scaled_timeout(
         raise ValueError(f"overhead_seconds must be >= 0, got {overhead_seconds}")
     if per_sample_seconds < 0:
         raise ValueError(f"per_sample_seconds must be >= 0, got {per_sample_seconds}")
-    # Integer ceil-division: exact for any size, unlike float math.ceil(a / b).
+    # Integer ceil division.
     batches = -(-num_samples // workers)
     return overhead_seconds + per_sample_seconds * batches
 
@@ -172,12 +152,7 @@ def probe_metric_keys(condition: str, name: str, *, sketch_aware: bool) -> tuple
 
 
 def _run_captured(argv: list[str], stage: str, timeout: float) -> None:  # noqa: DOC502
-    """Run one probe stage with stderr captured for failure diagnosis.
-
-    A failure's ``CalledProcessError``/``TimeoutExpired`` carries the child's stderr for the
-    caller's warning; ``errors="replace"`` keeps invalid bytes from masking that diagnostic
-    with a ``UnicodeDecodeError``. A successful stage's chatter goes to the debug log,
-    tail-capped, so it is not silently discarded.
+    """Run one probe stage; a failure carries the child's stderr.
 
     :param argv: Stage command line.
     :param stage: Label naming the stage (``render`` / ``metrics`` / ``sketch``).
@@ -230,7 +205,7 @@ def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
     _run_captured(
         render_argv(predictions_dir, audio_dir, settings),
         "render",
-        # The target is rendered too, which doubles the renderer work per sample.
+        # Each sample renders twice: prediction and target.
         timeout=scaled_timeout(
             n_samples * 2,
             overhead_seconds=RENDER_TIMEOUT_OVERHEAD_SECONDS,
@@ -249,8 +224,8 @@ def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
     )
     scored = load_aggregated_metrics(metrics_dir / AGGREGATED_METRICS_FILENAME)
     if (predictions_dir / SKETCH_TARGETS_FILENAME).is_file():
-        # A child process, not this thread: loading and running the pitch model draws from
-        # torch's global generator, which the training loop seeds its data loaders from.
+        # A child process: the pitch model draws from torch's global generator, which the
+        # training loop seeds its data loaders from.
         _run_captured(
             [sys.executable, "-m", _SKETCH_ADHERENCE_MODULE, str(probe_dir)],
             "sketch",
@@ -278,11 +253,7 @@ def run_audio_probe(  # noqa: DOC502 — raised by the subprocess.run calls
     :param step: Training ``global_step`` the predictions were staged at.
     :param settings: Render settings forwarded to the render stage.
     :param num_workers: Process-pool width of the metrics pass.
-    :returns: ``{"val_audio/<metric>_<stat>": value}`` for the rendered samples, plus
-        ``val_audio/sketch_*`` adherence when sketch targets were staged and
-        ``val_audio/mismatched_*`` for a staged mismatched-sketch probe; sketch-aware probes
-        repeat every value under the ``val_audio/<condition>/<measure>`` keys of
-        :func:`probe_metric_keys`.
+    :returns: Values keyed by every :func:`probe_metric_keys` key of each staged condition.
     :raises subprocess.CalledProcessError: propagated from a non-zero stage exit.
     :raises subprocess.TimeoutExpired: propagated when a stage exceeds its budget.
     :raises FileNotFoundError: when the metrics stage exits 0 without writing its CSV.
@@ -304,9 +275,6 @@ def run_audio_probe(  # noqa: DOC502 — raised by the subprocess.run calls
 def _stderr_tail(exc: BaseException) -> str:
     """Return the trailing stderr a subprocess error carries.
 
-    That tail is the child traceback that makes a probe failure diagnosable from the run
-    log.
-
     :param exc: Exception whose optional ``stderr`` attribute to read.
     :returns: Up to the last ``_STDERR_TAIL_CHARS`` characters, or ``""`` when absent.
     """
@@ -322,14 +290,8 @@ def _stderr_tail(exc: BaseException) -> str:
 class ValAudioProbe(Callback):
     """Render a fixed handful of validation predictions off-loop and log audio metrics.
 
-    Stages the first val batch's leading ``num_samples`` samples, hands them to ``probe_fn``
-    on a single worker thread, and logs the resulting metrics at the *next* validation, so
-    the training step never waits on a render.
-
-    At most one probe is in flight: when rendering is slower than the validation cadence,
-    epochs are skipped rather than queued, which bounds the backlog to zero. A probe
-    failure is logged and swallowed: a qualitative signal must never take a training run
-    down with it.
+    Metrics are logged at the next validation. At most one probe is in flight: a validation that
+    finds one still running is skipped. A probe failure is logged, never raised.
     """
 
     def __init__(
@@ -343,12 +305,9 @@ class ValAudioProbe(Callback):
         """Initialize the probe.
 
         :param probe_root: Directory each ``step-<global_step>/`` probe is staged under.
-        :param probe_fn: Called on a worker thread with the staged probe dir and the
-            originating ``global_step``; returns the fully-namespaced metrics to log
-            verbatim (e.g. ``{"val_audio/mss_mean": ...}``). Exceptions it raises are
-            logged as warnings at the next harvest and never crash the fit loop.
-        :param sample_rate: Render sample rate, staged so sketch adherence can be scored on
-            the rendered predictions.
+        :param probe_fn: Called on a worker thread with the staged probe dir and its
+            ``global_step``; returns the metrics to log, keys fully namespaced.
+        :param sample_rate: Render sample rate in Hz, staged for sketch-adherence scoring.
         :param num_samples: Upper bound on samples taken from the first val batch.
         """
         super().__init__()
@@ -403,8 +362,7 @@ class ValAudioProbe(Callback):
         predictions_dir = probe_dir / PREDICTIONS_DIRNAME
         predictions_dir.mkdir(parents=True, exist_ok=True)
         limit = self.num_samples
-        # No target-audio tensor: validation batches carry none, so the probe re-renders
-        # the target from its params.
+        # Validation batches carry no target audio; the target is re-rendered from its params.
         for name, tensor in (
             ("pred", outputs["preds"]),
             ("target-params", params),
@@ -453,18 +411,15 @@ class ValAudioProbe(Callback):
     ) -> None:
         """Re-sample the staged rows under foreign sketches and stage them as a sub-probe.
 
-        Each row keeps its own audio conditioning but receives ``sketch`` in place of its
-        stored one (the next row's), so the rendered result shows whether the sketch steers
-        the parameters against the audio. Skipped with fewer than two rows; a sampling failure
-        is logged and leaves the main probe intact.
+        Each row keeps its own audio conditioning but is sampled under ``sketch``. Skipped
+        with fewer than two rows; a sampling failure is logged and leaves the main probe intact.
 
         :param sub_dir: Directory of the sub-probe, under the step's probe directory.
         :param pl_module: Module providing ``sample_batch`` and its validation settings.
         :param batch: Full validation batch the rows came from.
         :param params: Target parameters of the staged rows.
         :param sketch: Sketch controls to condition each staged row on.
-        :param sources: Where each row's sketch came from, one string per row, staged so
-            the probe directory can name it beside the render.
+        :param sources: Where each row's sketch came from, one string per row.
         """
         if sketch.shape[0] < 2:
             return
@@ -475,8 +430,7 @@ class ValAudioProbe(Callback):
             for key, value in batch.items()
         }
         resampled_batch[SKETCH_CTRL_FIELD] = sketch
-        # A local generator: a draw from the global one would shift every later draw of
-        # the training run.
+        # A local generator: the global one is part of the training seed.
         generator = torch.Generator(device="cpu").manual_seed(int(params.sum().item()) % (2**31))
         noise = torch.randn(params.shape, generator=generator).to(params.device)
         try:
@@ -512,9 +466,7 @@ class ValAudioProbe(Callback):
     def teardown(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
         """Stop accepting new probes; the in-flight one is left to finish.
 
-        Deliberately no ``cancel_futures``: at most one probe exists, and its child
-        processes block interpreter exit until they complete (bounded by their scaled
-        timeouts), so the final probe's renders and metrics are still written.
+        No ``cancel_futures``: the final probe's renders and metrics are still written.
 
         :param trainer: Unused; present for the Lightning hook signature.
         :param pl_module: Unused; present for the Lightning hook signature.

@@ -14,26 +14,22 @@ import torch
 
 from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
 from synth_setter.render import (
-    _SURGE_SIMPLE_PARAMETERS,
-    RENDER_PROVENANCE_FILENAME,
     RenderConfig,
     make_renderer,
     render_prediction_dir,
 )
 from synth_setter.render_wclap import (
-    OPENDAW_FORK_COMMIT,
     WCLAP_MODULE_SHA256,
     WclapRenderer,
     encode_frame,
     read_frame,
-    resolve_clap_ids,
 )
 from tests.conftest import NODE, REPO_ROOT, WCLAP_MODULE
 
 _SAMPLE_RATE = 44100
 _NOTE = (60, 100, (0.0, 3.0))
 _PRESET = REPO_ROOT / "presets" / "surge-simple.fxp"
-# What the golden module reports after the baseline patch: its 775 `[id, name]` pairs.
+# The `[id, name]` pairs the golden module reports after the baseline patch.
 _RECORDED_HELLO = REPO_ROOT / "tests" / "data" / "wclap_hello_params.json"
 # The baseline patch, note 60 for 3 s of 4 s, seed 0: float32 bytes, left channel then right.
 _GOLDEN_RENDER_SHA256 = "1ae0009949380717f3b844adcfbfa8035af199e0a560077796fe1f9fe3b17f86"
@@ -43,9 +39,8 @@ _PARITY_PATCHES: dict[str, dict[str, float]] = {
     "cutoff-closed": {"a_filter_1_cutoff": 0.35},
     "cutoff-open": {"a_filter_1_cutoff": 0.8},
 }
-# Both engines start their oscillators at random phases, so renders of one patch spread
-# over 7-14 dB. One render of either is no reference: the WCLAP's median over these seeds
-# must fall inside the spread of this many SurgePy renders, widened by the margins below.
+# Both engines start oscillators at random phases, so one render is no reference: the WCLAP
+# median over these seeds must fall inside the spread of the SurgePy renders, plus margins.
 _WCLAP_SEEDS = range(8)
 _SURGEPY_ENSEMBLE_RENDERS = 12
 _PITCH_RELATIVE_TOLERANCE = 0.01
@@ -141,28 +136,11 @@ def test_stream_not_starting_with_the_magic_is_rejected() -> None:
         read_frame(io.BytesIO(b"[wclap] plugin output on stdout"))
 
 
-def test_every_spec_parameter_resolves_to_its_own_clap_id_in_the_recorded_hello() -> None:
-    clap_ids = resolve_clap_ids(_recorded_hello())
-
-    assert clap_ids.keys() == _SURGE_SIMPLE_PARAMETERS.keys()
-    assert len(set(clap_ids.values())) == len(clap_ids)
-
-
-@pytest.mark.parametrize("copies", [0, 2])
-def test_spec_parameter_reported_zero_or_two_times_is_a_drifted_module(copies: int) -> None:
-    reported = _recorded_hello()
-    cutoff = [entry for entry in reported if entry["name"] == "A Filter 1 Cutoff"]
-    others = [entry for entry in reported if entry["name"] != "A Filter 1 Cutoff"]
-
-    with pytest.raises(ValueError, match=f"reports {copies} parameters named 'A Filter 1 Cutoff'"):
-        resolve_clap_ids(others + cutoff * copies)
-
-
 def test_module_other_than_the_golden_one_is_refused_before_any_render(tmp_path: Path) -> None:
     module = tmp_path / "module.wasm"
     module.write_bytes(b"\0asm another build")
 
-    # Any executable stands in for Node: the digest is checked before a host starts.
+    # The digest is checked before a host starts, so any executable stands in for Node.
     with pytest.raises(ValueError, match=WCLAP_MODULE_SHA256):
         make_renderer(_config(module_path=str(module), node_path=sys.executable))
 
@@ -195,7 +173,7 @@ def test_wclap_render_does_not_depend_on_process_or_on_what_was_rendered_before(
     renderer = _wclap()
 
     first = renderer.render(patch, *_NOTE)
-    renderer.render(other_patch, 48, 64, (0.5, 1.0))
+    renderer.render(other_patch, 48, 100, (0.5, 1.0))
     after_other_render = renderer.render(patch, *_NOTE)
     in_another_process = _wclap().render(patch, *_NOTE)
 
@@ -286,7 +264,7 @@ def test_wclap_renders_fall_inside_the_spread_of_surgepy_renders(
             for ours in wclap
         ),
     }
-    # Kept for the record when WCLAP_PARITY_OUTPUT_DIR is set; the bounds below are the test.
+    # WCLAP_PARITY_OUTPUT_DIR keeps the renders.
     output_dir = Path(os.environ.get("WCLAP_PARITY_OUTPUT_DIR", str(tmp_path)))
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / f"{patch_name}.json").write_text(json.dumps(metrics, indent=2) + "\n")
@@ -314,7 +292,7 @@ def test_wclap_renders_fall_inside_the_spread_of_surgepy_renders(
 
 
 @pytest.mark.requires_wclap
-def test_prediction_directory_renders_through_the_wclap_backend_and_records_what_rendered(
+def test_prediction_directory_renders_through_the_wclap_backend(
     tmp_path: Path,
 ) -> None:
     rng = np.random.default_rng(0)
@@ -335,7 +313,3 @@ def test_prediction_directory_renders_through_the_wclap_backend_and_records_what
 
     sample = tmp_path / "audio" / "sample_0"
     assert all((sample / name).is_file() for name in ("pred.wav", "target.wav", "params.csv"))
-    provenance = json.loads((tmp_path / "audio" / RENDER_PROVENANCE_FILENAME).read_text())
-    assert provenance["seed"] == 5
-    assert provenance["moduleSha256"] == WCLAP_MODULE_SHA256
-    assert provenance["bridgeCommit"] == OPENDAW_FORK_COMMIT

@@ -1,8 +1,5 @@
 # @package _global_
 
-# Plain conditional flow: mel in, parameters out, no sketch.
-#
-# This arm has no counterpart among the 2M-step ablation runs, which are all sketch arms:
-# it is their shared recipe with the sketch switched off.
+# Mel in, parameters out, no sketch.
 
 run_name: baseline

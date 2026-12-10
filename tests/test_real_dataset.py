@@ -1,7 +1,6 @@
 """Opt-in: the real dataset on disk matches the layout the tiny test dataset imitates.
 
-Set ``SYNTH_SETTER_DATASET_ROOT`` to the dataset directory to run it. It is the only guard
-against the test fixture drifting from the real data.
+Set ``SYNTH_SETTER_DATASET_ROOT`` to the dataset directory to run it.
 """
 
 import os

@@ -1,4 +1,4 @@
-// The Node side of render.backend=wclap: openDAW's BridgeRender, driven over stdin/stdout by WclapRenderer.
+// Runs openDAW's BridgeRender for WclapRenderer over stdin/stdout.
 //
 //   node host.mjs BUNDLE      BUNDLE is third_party/opendaw/opendaw-bridge.mjs (make wclap-bridge)
 //
@@ -8,8 +8,8 @@
 //   render -> {op, id, frames, parameters: [{param_id, value}], notes: [BridgeRender.NoteEvent]}
 //          <- {ok, id, settlingCalls, rssBytes} + left f32[frames] + right f32[frames]
 //          <- {ok: false, id, kind: "refused" | "plugin" | "internal", message}
-// This file holds no CLAP logic: every plugin call is BridgeRender's. Licensed as this repository (LICENSE);
-// the openDAW bridge in the bundle it imports is AGPL-3.0-or-later (third_party/opendaw/LICENSE).
+// Licensed as this repository (LICENSE); the bridge in the bundle is AGPL-3.0-or-later
+// (third_party/opendaw/LICENSE).
 import {Console} from "node:console"
 import {createHash} from "node:crypto"
 import {readFileSync} from "node:fs"
@@ -17,21 +17,19 @@ import {pathToFileURL} from "node:url"
 
 const MAGIC = Buffer.from("WCL1")
 const PREFIX_BYTES = MAGIC.length + 4
-// A .fxp is a 60-byte header, then Surge's `sub3` chunk: the CLAP state BridgeRender lays the events over
+// A .fxp is this header, then Surge's `sub3` chunk, which is the CLAP state
 const FXP_HEADER_BYTES = 60
 const CLOCK_EPOCH_MS = 1_700_000_000_000
 
-// The bridge's WASI shim reads crypto.getRandomValues, performance.now and Date.now through globals at call
-// time. With a seed, the three answer from this state, which every render resets; seed null restores real ones.
-// Surge seeds its oscillator phases from the wall clock's whole seconds, not from random bytes, so the seed
-// also moves the wall clock's first instant, one second per seed.
+// With a seed, crypto.getRandomValues, performance.now and Date.now answer from this state, reset per render.
+// Surge seeds oscillator phases from the wall clock's whole seconds, so the seed also shifts Date.now by seconds.
 const pin = {seed: null, word: 0, reads: 0}
 const real = {crypto: globalThis.crypto, performanceNow: performance.now.bind(performance), dateNow: Date.now}
 const reseed = () => {
     pin.word = (pin.seed ?? 0) >>> 0
     pin.reads = 0
 }
-// mulberry32: a counter stepped by a constant, then mixed
+// mulberry32
 const nextWord = () => {
     pin.word = (pin.word + 0x6D2B79F5) >>> 0
     const mixed = Math.imul(pin.word ^ (pin.word >>> 15), pin.word | 1)
@@ -45,14 +43,14 @@ const getRandomValues = target => {
     })
     return target
 }
-// one millisecond per read: monotonic, and a plugin waiting on the clock still sees it move
+// one millisecond per read, so a plugin waiting on the clock sees it move
 const pinnedClock = (origin, now) => () => pin.seed === null ? now() : origin(pin.seed) + pin.reads++
 Object.defineProperty(globalThis, "crypto", {
     value: {getRandomValues, subtle: real.crypto.subtle, randomUUID: () => real.crypto.randomUUID()}
 })
 Object.defineProperty(globalThis, "performance", {value: {now: pinnedClock(() => 0, real.performanceNow)}})
 Date.now = pinnedClock(seed => CLOCK_EPOCH_MS + seed * 1000, real.dateNow)
-// the bridge prints the plugin's output with console.log, and stdout carries the frames
+// stdout carries the frames; the bridge logs plugin output with console.log
 globalThis.console = new Console(process.stderr, process.stderr)
 
 const {BridgeRender} = await import(pathToFileURL(process.argv[2]).href)
@@ -68,8 +66,7 @@ const send = (header, ...payload) => {
 const session = {}
 const hello = async ({module, state, clapId, sampleRate, seed}) => {
     const bytes = new Uint8Array(readFileSync(module))
-    // held for the life of the process: V8 keeps the compiled code of a module that is alive, so the
-    // instances BridgeRender creates per render do not compile again
+    // kept alive so per-render instances reuse V8's compiled code
     const kept = await WebAssembly.compile(bytes)
     const baseState = new Uint8Array(readFileSync(state)).slice(FXP_HEADER_BYTES)
     Object.assign(session, {module: bytes, kept, baseState, clapId, sampleRate})
@@ -93,7 +90,7 @@ const render = async ({id, frames, parameters, notes}) => {
     send({ok: true, id, settlingCalls, rssBytes: process.memoryUsage().rss}, samples(left), samples(right))
 }
 
-// BridgeRender refuses a request with a plain Error before or instead of rendering; a failing plugin says so
+// a plain Error is a refused request; plugin failures are named in the message
 const kindOf = error => {
     if (error instanceof WebAssembly.RuntimeError || /^the plugin (failed|did not load)/.test(error?.message)) {
         return "plugin"
@@ -110,7 +107,7 @@ const handle = async request => {
 }
 
 let pending = Buffer.alloc(0)
-// stdin closing ends the loop and the process, so a parent that dies leaves no host behind
+// stdin closing ends the process, so a dead parent leaves no host behind
 for await (const chunk of process.stdin) {
     pending = Buffer.concat([pending, chunk])
     while (pending.length >= PREFIX_BYTES) {

@@ -1,8 +1,6 @@
 # @package _global_
 
-# Sketch conditioning on the three-group music profile (386 channels): loudness,
-# spectral centroid and pitch activations, read from the stored `sketch` struct column,
-# become 32 zero-initialised control tokens appended to the parameter tokens.
+# Sketch conditioning: loudness, spectral centroid and pitch activations.
 
 run_name: abl2m_cond_music
 

@@ -1,8 +1,7 @@
 """The compiled bf16 encoder forward stays correct under torch 2.11's Inductor.
 
-Inductor's loop reordering after fusion reads stale memory in stacked transformer training graphs,
-turning the encoder's bf16 output into garbage rows on some steps. The module compiles with that
-pass disabled; this test fails if the option is dropped.
+Its loop reordering after fusion reads stale memory; the module compiles with that pass disabled,
+and this test fails if the option is dropped.
 """
 
 from functools import partial
@@ -23,8 +22,7 @@ pytestmark = [
 class _TransformerStack(torch.nn.Module):
     """Pre-norm transformer layers applied in a Python loop, as the AST encoder runs them.
 
-    A user-defined forward matters: ``Module.compile`` leaves a bare ``nn.Sequential`` of
-    built-in layers uncompiled, so the stack must be a module Dynamo traces into.
+    ``Module.compile`` leaves a bare ``nn.Sequential`` uncompiled, hence the explicit forward.
     """
 
     def __init__(self, num_layers: int) -> None:
@@ -64,8 +62,7 @@ def _fill_free_cuda_memory(value: float) -> None:
 
 def test_compiled_encoder_training_output_ignores_stale_cuda_memory() -> None:
     torch.manual_seed(0)
-    # Four stacked layers at the AST's width and token count is the smallest shape that
-    # reliably exposed the stale-memory read in the fused training graph.
+    # The smallest shape that reliably exposed the stale read.
     module = (
         VSTFlowMatchingModule(
             encoder=_TransformerStack(num_layers=4),

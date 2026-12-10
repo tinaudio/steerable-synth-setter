@@ -1,16 +1,8 @@
 """Hydra entrypoint: evaluate a trained checkpoint on a datamodule's held-out splits.
 
-``mode=test`` and ``mode=validate`` log the parameter-error metrics of the split.
-``mode=predict`` writes sampled parameters for the prediction split and can then render
-them through Surge and score the renders against their targets. Every mode dumps the
-collected metrics to ``<output_dir>/metrics/metrics.json``.
-
-Typical usage::
-
-    synth-setter-eval experiment=sketch_mel ckpt_path=/runs/x/checkpoints/last.ckpt \
-        datamodule.dataset_root=/data/surge-simple-2m
-    synth-setter-eval experiment=sketch_mel ckpt_path=... datamodule.dataset_root=... \
-        mode=predict evaluation.render_vst=true evaluation.compute_metrics=true
+``mode=test`` and ``mode=validate`` log parameter-error metrics. ``mode=predict`` writes
+sampled parameters and can render and score them. Every mode writes
+``<output_dir>/metrics/metrics.json``.
 """
 
 import json
@@ -57,12 +49,10 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
 ) -> dict[str, float]:
     """Render the written predictions, compute audio metrics, and return their aggregates.
 
-    Both stages run as child processes, so the renderer and the metrics process pool start
-    from a clean interpreter rather than one holding an initialised accelerator.
+    Both stages run as child processes, away from this process's initialised accelerator.
 
-    :param cfg: Reads the ``cfg.evaluation`` gates and worker count, the ``cfg.render``
-        settings, and ``cfg.paths.output_dir`` for the ``predictions/``, ``audio/`` and
-        ``metrics/`` directories.
+    :param cfg: Run config; ``paths.output_dir`` holds ``predictions/``, ``audio/`` and
+        ``metrics/``.
     :param loggers: Loggers that receive the aggregated audio metrics.
     :returns: ``{"audio/<name>_<stat>": value}`` when ``evaluation.compute_metrics`` ran;
         empty otherwise.
@@ -82,8 +72,7 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
                 "configure callbacks.prediction_writer so trainer.predict writes them."
             )
         args = render_argv(predictions_dir, audio_dir, RenderConfig.from_cfg(cfg.render))
-        # Each pred file stores at most one configured batch, so this is a conservative
-        # budget when the final batch is ragged.
+        # Upper bound: each pred file holds at most one batch.
         n_render_samples = (
             sum(1 for path in predictions_dir.glob("pred-*.pt") if path.is_file())
             * cfg.datamodule.batch_size
@@ -108,8 +97,7 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
             "containing an `audio/` subdirectory."
         )
     args = audio_metrics_argv(audio_dir, metrics_dir, cfg.evaluation.num_workers)
-    # Upper-bounds the sample count the metrics pass scores (it skips subdirs lacking
-    # both wavs); the surplus only loosens the budget.
+    # Upper bound: the metrics pass skips subdirs lacking both wavs.
     n_metric_samples = sum(1 for path in audio_dir.glob("*") if path.is_dir())
     log.info(f"Computing audio metrics: {args}")
     subprocess.run(  # noqa: S603
@@ -137,10 +125,9 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
 def _dump_metric_dict(metric_dict: dict[str, Any], output_dir: Path) -> Path:
     """Serialize ``metric_dict`` to ``<output_dir>/metrics/metrics.json``; return the path.
 
-    Lightning tensors and numpy arrays are coerced to native floats / lists so the file
-    can be parsed without importing torch.
+    Tensors and arrays are written as floats and lists.
 
-    :param metric_dict: Return value of :func:`evaluate`'s first tuple element.
+    :param metric_dict: Metrics to write.
     :param output_dir: Run output dir; the ``metrics/`` subdir is created if missing.
     :returns: Path to the written ``metrics.json``.
     """
@@ -162,14 +149,11 @@ def _dump_metric_dict(metric_dict: dict[str, Any], output_dir: Path) -> Path:
 def evaluate(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
     """Evaluate the given checkpoint in the configured mode.
 
-    Sampling noise is drawn from the global generators. Without ``cfg.seed`` the run is
-    unseeded, so two evaluations of one checkpoint differ by sampling noise.
+    Unseeded when ``cfg.seed`` is null or 0: sampling noise then differs between runs.
 
     :param cfg: Hydra-composed config; ``ckpt_path`` is a local Lightning checkpoint.
-    :return: ``(metric_dict, object_dict)``. ``metric_dict`` merges
-        ``trainer.callback_metrics`` (``torch.Tensor`` values) with the audio metrics of
-        predict post-processing (Python ``float``), so callers iterating values must
-        handle both.
+    :return: ``(metric_dict, object_dict)``; ``metric_dict`` values are tensors (callback
+        metrics) or floats (audio metrics).
     :raises ValueError: ``cfg.mode`` is not ``test``, ``validate`` or ``predict``.
     """
     mode = cfg.mode
@@ -221,8 +205,7 @@ def evaluate(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
             return_predictions=False,
             weights_only=False,
         )
-        # trainer.predict runs on every rank, but the post-processing stages share one
-        # output dir.
+        # Every rank predicts, but post-processing shares one output dir.
         if trainer.is_global_zero:
             audio_metrics = _run_predict_postprocessing(cfg, logger)
 
@@ -239,7 +222,7 @@ def evaluate(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
 def main(cfg: DictConfig) -> None:
     """Run the evaluation entrypoint.
 
-    :param cfg: DictConfig configuration composed by Hydra.
+    :param cfg: Hydra-composed config.
     """
     # An explicit paths.output_dir override may name a directory Hydra did not create.
     Path(cfg.paths.output_dir).mkdir(parents=True, exist_ok=True)

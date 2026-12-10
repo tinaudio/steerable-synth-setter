@@ -45,17 +45,11 @@ def register_resolvers() -> None:
 
 @jaxtyped(typechecker=beartype)
 def install_dynamo_typecheck_bypass() -> None:
-    """Make jaxtyping's disable switch read ``True`` for the duration of Dynamo tracing.
+    """Make jaxtyping's disable switch read ``True`` while Dynamo traces.
 
-    ``jaxtyped`` binds axis sizes in a thread-local memo stack it pushes on entry and pops in
-    a ``finally`` on exit. Dynamo re-executes a traced frame after a graph break without
-    unwinding that stack, so the next pass type-checks against a desynchronized memo and
-    rejects arguments that satisfy their own annotation. Checking during tracing buys nothing
-    regardless: Dynamo already guards the compiled graph on dtype and shape. Eager execution
-    keeps full type checking.
-
-    Idempotent, and leaves any explicit ``JAXTYPING_DISABLE`` setting readable and writable
-    through the same attribute.
+    Dynamo re-executes a traced frame without unwinding ``jaxtyped``'s memo stack, so checks
+    during tracing reject valid arguments. Eager execution keeps full type checking.
+    Idempotent; an explicit ``JAXTYPING_DISABLE`` setting still applies.
 
     :raises RuntimeError: If jaxtyping no longer stores the switch on its config instance.
     """
@@ -148,10 +142,9 @@ def log_hyperparameters(cfg: DictConfig, model: LightningModule, trainer: Traine
 class ValidationAlignedModelCheckpoint(ModelCheckpoint):
     """Align monitored weights with validation while preserving recovery cadence.
 
-    Stock ``ModelCheckpoint`` at a step cadence ranks top-k using the metric from the
-    PREVIOUS validation, so the file labelled best holds weights the metric never scored.
-    This writes ``last.ckpt`` at the step cadence and defers the top-k decision to the
-    validation that follows. Requires a ``monitor``, a positive ``every_n_train_steps`` and
+    Stock ``ModelCheckpoint`` at a step cadence ranks top-k with the PREVIOUS validation's
+    metric. This writes ``last.ckpt`` at the step cadence and defers top-k to the next
+    validation. Requires a ``monitor``, a positive ``every_n_train_steps`` and
     ``save_last: true``.
     """
 
