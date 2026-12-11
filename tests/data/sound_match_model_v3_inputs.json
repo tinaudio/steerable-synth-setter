@@ -1,0 +1,86 @@
+[
+  {
+    "name": "content",
+    "kind": "audio",
+    "sampleRate": 44100
+  },
+  {
+    "name": "sketch",
+    "kind": "audio",
+    "sampleRate": 44100
+  },
+  {
+    "name": "noise",
+    "kind": "noise"
+  },
+  {
+    "name": "steps",
+    "kind": "value",
+    "default": 200
+  },
+  {
+    "name": "content_cfg",
+    "kind": "value",
+    "default": 2.0
+  },
+  {
+    "name": "sketch_cfg",
+    "kind": "value",
+    "default": 2.0
+  },
+  {
+    "name": "use_content",
+    "kind": "value",
+    "default": 1
+  },
+  {
+    "name": "use_sketch",
+    "kind": "value",
+    "default": 1
+  },
+  {
+    "name": "keep_loudness",
+    "kind": "value",
+    "default": 1
+  },
+  {
+    "name": "keep_centroid",
+    "kind": "value",
+    "default": 1
+  },
+  {
+    "name": "keep_pitch",
+    "kind": "value",
+    "default": 1
+  },
+  {
+    "name": "draw_note",
+    "kind": "value",
+    "default": 0
+  },
+  {
+    "name": "note_pitch",
+    "kind": "value",
+    "default": 60
+  },
+  {
+    "name": "note_start",
+    "kind": "value",
+    "default": 0.0
+  },
+  {
+    "name": "note_end",
+    "kind": "value",
+    "default": 2.0
+  },
+  {
+    "name": "note_loudness",
+    "kind": "value",
+    "default": -0.5
+  },
+  {
+    "name": "note_centroid",
+    "kind": "value",
+    "default": 0.0
+  }
+]

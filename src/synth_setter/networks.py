@@ -465,6 +465,42 @@ class ApproxEquivTransformer(nn.Module):
         return self.projection.token_to_param(x[:, :num_param_tokens])
 
 
+class JointSketchDiT(ApproxEquivTransformer):
+    """Vector field of a joint-sketch checkpoint: the sketch has a flow time of its own.
+
+    Sampling adds :meth:`sketch_time_embed` to every control token. ``sketch_head``, the
+    sketch velocity the full repository trains, is loaded and not evaluated here.
+    """
+
+    @jaxtyped(typechecker=beartype)
+    def __init__(self, *args: object, sketch_channels: int, **kwargs: object) -> None:
+        """Build the field, the sketch time embedding and the sketch head.
+
+        :param *args: Positional :class:`ApproxEquivTransformer` arguments.
+        :param sketch_channels: Sketch channels per frame.
+        :param **kwargs: Keyword :class:`ApproxEquivTransformer` arguments.
+        """
+        super().__init__(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        self.sketch_time_encoding = SinusoidalEncoding(_TIME_ENCODING_DIM)
+        self.sketch_time_ffn = nn.Sequential(
+            nn.Linear(_TIME_ENCODING_DIM, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        self.sketch_head = nn.Linear(self.d_model, sketch_channels)
+
+    @jaxtyped(typechecker=beartype)
+    def sketch_time_embed(
+        self, sketch_time: Float[Tensor, "batch 1"]
+    ) -> Float[Tensor, "batch 1 d_model"]:
+        """Embed the sketch flow time: 1 is the clean sketch, 0 pure noise.
+
+        :param sketch_time: Sketch flow time per row.
+        :returns: One embedding per row, added to every control token.
+        """
+        return self.sketch_time_ffn(self.sketch_time_encoding(sketch_time)).unsqueeze(1)
+
+
 def make_sin_pos_enc(max_len: int, d_enc: int) -> torch.Tensor:
     """Build a sinusoidal positional encoding.
 

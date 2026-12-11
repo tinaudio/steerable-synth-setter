@@ -25,27 +25,39 @@ from jaxtyping import Bool, Float, Shaped, jaxtyped
 from lightning import LightningModule
 from lightning.pytorch.utilities import grad_norm
 
-from synth_setter import networks
+from synth_setter import networks, utils
 from synth_setter.metrics import (
     BestSwapParamMSE,
     NumberGroupOptimalAssignmentParamMSE,
     midi_pitch_residuals,
 )
-from synth_setter.networks import SketchControlTokens
+from synth_setter.networks import JointSketchDiT, SketchControlTokens
 from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, resolve_param_spec
 from synth_setter.sketch import SKETCH_CTRL_FIELD, SketchControls, resolve_sketch_controls
 from synth_setter.utils import install_dynamo_typecheck_bypass, local_file
 
-# Checkpoints of the full synth-setter repository pickle their networks under this module
-# path; the classes are the ones in synth_setter.networks.
-_FULL_REPOSITORY_NETWORKS: Final = "synth_setter.models.components.transformer"
-sys.modules.setdefault(_FULL_REPOSITORY_NETWORKS, networks)
+# Checkpoints of the full synth-setter repository pickle their networks and scheduler under
+# these module paths; the classes are the ones in the modules they map to.
+_FULL_REPOSITORY_MODULES: Final = {
+    "synth_setter.models.components.transformer": networks,
+    "synth_setter.models.components.joint_sketch_transformer": networks,
+    "synth_setter.utils.lr_scheduler": utils,
+}
+for _name, _module in _FULL_REPOSITORY_MODULES.items():
+    sys.modules.setdefault(_name, _module)
 # Hyperparameters of such a checkpoint that this model fixes, with the only value it supports.
 _FULL_REPOSITORY_FIXED: Final = {
     "conditioning": "mel",
     "warmup_steps": 0,
     "rectified_sigma_min": 0.0,
+    "parameterization": "velocity",
+    "endpoint_loss": "mse",
+    "endpoint_time_weighting": "uniform",
+    "seeded_evaluation": False,
+    "sketch_noise_level": 1.0,
 }
+# Encoder settings a checkpoint's weights do not show; the values of every config here.
+_ENCODER_HEADS: Final = 8
 
 _BATCH_SHAPE = "batch"
 _BATCH_ANY_SHAPE = "batch ..."
@@ -125,6 +137,9 @@ class TrainStepOutputs:
 
 
 type _TimeField = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+# What a joint-sketch model does with a sketch group that is not kept. It never trained
+# without one group: "ignore" keeps it, "noise" replaces it with the noise sketch's.
+type JointDrop = Literal["ignore", "noise"]
 type SampleMethod = Literal["rk4", "euler"]
 
 
@@ -255,6 +270,94 @@ def _bind_branch(
         )
 
     return evaluate
+
+
+@jaxtyped(typechecker=beartype)
+def fixed_sketch_noise(
+    sketch_tokens: SketchControlTokens, frames: int
+) -> Float[torch.Tensor, "1 channels frames"]:
+    """Return the noise sketch a joint-sketch model samples its unconditional branch from.
+
+    One fixed draw for every clip, so a sample depends on its own row only. The full
+    repository seeds its draw from the bytes of the whole batch's sketch.
+
+    :param sketch_tokens: The model's control tokenizer.
+    :param frames: Frames per sketch row.
+    :returns: Standard-normal ``(1, channels, frames)`` sketch.
+    """
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    return torch.randn(1, sketch_tokens.layout.num_controls, frames, generator=generator)
+
+
+@jaxtyped(typechecker=beartype)
+def control_token_branches(
+    field: torch.nn.Module,
+    sketch_tokens: SketchControlTokens,
+    controls: Float[torch.Tensor, "batch channels frames"],
+    keep: Bool[torch.Tensor, "batch groups"],
+    sketch_noise: Float[torch.Tensor, "rows channels frames"] | None = None,
+    joint_drop: JointDrop = "ignore",
+) -> ControlTokenBranches:
+    """Build both control-token branches for sampling.
+
+    A conditional field zeroes a group that is not kept, as its training did, and drops the
+    sketch to the positional encoding. A joint-sketch field holds the sketch at sketch time 1
+    and contrasts it with a noise sketch at time 0.
+
+    :param field: Model velocity field; its class selects the branch pair.
+    :param sketch_tokens: The model's control tokenizer.
+    :param controls: Reference sketch.
+    :param keep: Per-group keep mask of the conditional branch (True = kept).
+    :param sketch_noise: Noise sketch of a joint-sketch field, one row or one per batch
+        row; ``None`` draws :func:`fixed_sketch_noise`. Unused by a conditional field.
+    :param joint_drop: What a joint-sketch field does with a group that is not kept.
+    :returns: Conditional and unconditional control tokens.
+    """
+    rows = controls.shape[0]
+    if not isinstance(field, JointSketchDiT):
+        return ControlTokenBranches(
+            conditional=sketch_tokens(controls, keep),
+            unconditional=sketch_tokens.unconditional(rows),
+        )
+    if sketch_noise is None:
+        sketch_noise = fixed_sketch_noise(sketch_tokens, controls.shape[2]).to(controls)
+    noise = sketch_noise.expand(rows, -1, -1)
+    if joint_drop == "noise":
+        widths = sketch_tokens.layout.group_widths
+        channels = [keep[:, index, None].expand(-1, width) for index, width in enumerate(widths)]
+        controls = torch.where(torch.cat(channels, dim=1)[:, :, None], controls, noise)
+    every_group = torch.ones_like(keep)
+    clean = torch.ones(rows, 1, dtype=controls.dtype, device=controls.device)
+    return ControlTokenBranches(
+        conditional=sketch_tokens(controls, every_group) + field.sketch_time_embed(clean),
+        unconditional=sketch_tokens(noise, every_group)
+        + field.sketch_time_embed(torch.zeros_like(clean)),
+    )
+
+
+@jaxtyped(typechecker=beartype)
+def _encoder_from_weights(
+    state: Mapping[str, Shaped[torch.Tensor, ...]],
+) -> networks.AudioSpectrogramTransformer:
+    """Rebuild the encoder of a checkpoint that stores its weights and not the module.
+
+    Widths and depths are read from the weights. Head count, patch stride and mel shape are
+    not in them: the stride and shape of another encoder fail the load, another head count
+    does not.
+
+    :param state: The checkpoint's state dict.
+    :returns: Freshly initialised encoder with the checkpoint's shapes.
+    """
+    kernel = state["encoder.patch_embed.projection.weight"]
+    blocks = {key.split(".")[2] for key in state if key.startswith("encoder.blocks.")}
+    return networks.AudioSpectrogramTransformer(
+        d_model=kernel.shape[0],
+        n_heads=_ENCODER_HEADS,
+        n_layers=len(blocks),
+        n_conditioning_outputs=state["encoder.embed_tokens"].shape[1],
+        patch_size=kernel.shape[-1],
+        input_channels=kernel.shape[1],
+    )
 
 
 @jaxtyped(typechecker=beartype)
@@ -445,14 +548,20 @@ class VSTFlowMatchingModule(LightningModule):
         """Load a checkpoint named by a local path or a Hugging Face URI.
 
         A checkpoint of the full synth-setter repository loads as is: its weights fit this
-        model, and the hyperparameters this ``__init__`` does not take are dropped.
+        model, and the hyperparameters this ``__init__`` does not take are dropped. One
+        saved without its encoder module gets the encoder its weights describe.
 
         :param checkpoint_path: Local path or ``hf://<repo_id>[@<revision>]/<file>``.
         :param *args: Passed to ``LightningModule.load_from_checkpoint``.
         :param **kwargs: Passed to ``LightningModule.load_from_checkpoint``.
         :returns: The module with the checkpoint's weights and hyperparameters.
         """
-        return super().load_from_checkpoint(local_file(checkpoint_path), *args, **kwargs)
+        path = local_file(checkpoint_path)
+        # Memory-mapped: only the hyperparameters and a few shapes are read.
+        stored = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        if "encoder" not in stored["hyper_parameters"]:
+            kwargs.setdefault("encoder", _encoder_from_weights(stored["state_dict"]))
+        return super().load_from_checkpoint(path, *args, **kwargs)
 
     @jaxtyped(typechecker=beartype)
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
@@ -542,11 +651,15 @@ class VSTFlowMatchingModule(LightningModule):
 
     @jaxtyped(typechecker=beartype)
     def _control_token_branches_from_batch(
-        self, batch: _SampleBatch
+        self,
+        batch: _SampleBatch,
+        sketch_noise: Float[torch.Tensor, "rows channels frames"] | None = None,
     ) -> ControlTokenBranches | None:
-        """Build both control-token branches for sampling.
+        """Build both control-token branches for sampling, every sketch group kept.
 
         :param batch: Model batch.
+        :param sketch_noise: Noise sketch of a joint-sketch field; see
+            :func:`control_token_branches`.
         :returns: Both control-token branches, or ``None`` without a sketch.
         :raises ValueError: A sketch is configured and the batch's ``sketch_ctrl`` is ``None``.
         """
@@ -561,9 +674,8 @@ class VSTFlowMatchingModule(LightningModule):
             dtype=torch.bool,
             device=controls.device,
         )
-        return ControlTokenBranches(
-            conditional=self.sketch_tokens(controls, keep),
-            unconditional=self.sketch_tokens.unconditional(controls.shape[0]),
+        return control_token_branches(
+            self.vector_field, self.sketch_tokens, controls, keep, sketch_noise
         )
 
     @jaxtyped(typechecker=beartype)
@@ -596,7 +708,10 @@ class VSTFlowMatchingModule(LightningModule):
 
         :param batch: Model batch.
         :returns: Flow loss, its per-parameter breakdowns, and the penalty.
+        :raises ValueError: The field is a joint-sketch one, whose objective is not this.
         """
+        if isinstance(self.vector_field, JointSketchDiT):
+            raise ValueError("a joint-sketch model samples only; its objective is not here")
         params = batch["params"]
         # Noise is drawn, and optimal-transport matched to the params, by the data loader.
         noise = batch["noise"]
@@ -731,6 +846,7 @@ class VSTFlowMatchingModule(LightningModule):
         content_cfg_strength: float,
         sketch_cfg_strength: float,
         sample_steps: int | None = None,
+        sketch_noise: Float[torch.Tensor, "rows channels frames"] | None = None,
     ) -> Float[torch.Tensor, "batch params"]:
         """Sample model-space parameters from caller-supplied noise.
 
@@ -739,6 +855,8 @@ class VSTFlowMatchingModule(LightningModule):
         :param content_cfg_strength: Non-negative content guidance scale.
         :param sketch_cfg_strength: Non-negative sketch guidance scale.
         :param sample_steps: Positive integration steps; ``None`` uses ``test_sample_steps``.
+        :param sketch_noise: Noise sketch of a joint-sketch field; see
+            :func:`control_token_branches`.
         :returns: Sampled model-space parameters.
         :raises ValueError: Noise, a guidance scale, or the step count is invalid.
         """
@@ -768,7 +886,7 @@ class VSTFlowMatchingModule(LightningModule):
             steps,
             content_cfg_strength,
             sketch_cfg_strength=sketch_cfg_strength,
-            control_tokens=self._control_token_branches_from_batch(batch),
+            control_tokens=self._control_token_branches_from_batch(batch, sketch_noise),
         )
 
     @jaxtyped(typechecker=beartype)

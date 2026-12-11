@@ -62,6 +62,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: make wclap-module
+      - name: Cache the pinned Hugging Face checkpoints
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          # The tests hold the pinned revisions: a new pin misses the cache.
+          key: hf-checkpoints-${{ hashFiles('tests/test_demo_checkpoint.py', 'tests/test_full_repository_checkpoints.py') }}
       # The gpu-marked test needs CUDA: `make test-gpu`.
       - name: Pytest
         env:

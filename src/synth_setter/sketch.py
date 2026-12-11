@@ -116,6 +116,8 @@ class SketchControlSpec(BaseModel):
         Control tokens the time axis is resampled to.
     .. attribute :: pitch_zero_threshold
         Pitch activations below this zero-bin at batch preparation.
+    .. attribute :: pitch_pooling
+        How pitch activations reach the stored frames: their maximum, the only one here.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
@@ -126,6 +128,7 @@ class SketchControlSpec(BaseModel):
     num_control_tokens: PositiveInt = 32
     # Below 0 would disable binning; above 1 would zero the whole pitch block.
     pitch_zero_threshold: float = Field(default=0.1, ge=0.0, le=1.0)
+    pitch_pooling: Literal["max"] = "max"
 
     @property
     def has_mel_group(self) -> bool:

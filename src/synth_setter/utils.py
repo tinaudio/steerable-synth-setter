@@ -22,6 +22,9 @@ from omegaconf import DictConfig, OmegaConf
 
 log = logging.getLogger(__name__)
 
+# The full repository's scheduler class, named by its checkpoints' pickled hyperparameters.
+ResumeAwareCosineAnnealingLR = torch.optim.lr_scheduler.CosineAnnealingLR
+
 _HF_SCHEME: Final = "hf://"
 _JAXTYPING_FLAG: Final = "jaxtyping_disable"
 _JAXTYPING_EXPLICIT_FLAG: Final = "_synth_setter_explicit_jaxtyping_disable"

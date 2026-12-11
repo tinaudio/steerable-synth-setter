@@ -178,8 +178,11 @@ is `auto` by default: CUDA when available, else CPU.
 
 - One bundle per checkpoint and solver. `stats.npz` is the one of the checkpoint's training dataset.
 - A baseline checkpoint declares `content`, `noise`, `steps`, `content_cfg`, `use_content`. A sketch
-  checkpoint adds the sketch sound, its guidance, one `keep_<group>` flag per sketch group and the
-  drawn-note inputs.
+  checkpoint adds the sketch sound, its guidance, `keep_loudness`, `keep_centroid`, `keep_pitch` and
+  the drawn-note inputs. The mel group of a `music_mel` checkpoint has no input: it is always on.
+- A checkpoint of the full repository's joint-sketch model exports too. It never trained with one
+  sketch group missing, so its `keep_*` inputs do nothing; `--joint-keep noise` exports a graph
+  that replaces the group with noise instead.
 - The graph's front ends are float32 convolution forms of `fill.make_spectrogram` and the
   `sketch_adherence` extraction (`torch.stft` and complex tensors do not export). Against the
   dataset's float64 mel they differ by up to 7e-3 dB; `tests/test_export_e2e.py` holds predictions

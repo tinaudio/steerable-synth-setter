@@ -29,7 +29,15 @@ from torch._higher_order_ops.while_loop import while_loop
 from torch.nn import functional as F  # noqa: N812 — torch convention
 
 from synth_setter.fill import MEL_N_MELS
-from synth_setter.model import _STEPPERS, SampleMethod, VSTFlowMatchingModule
+from synth_setter.model import (
+    _STEPPERS,
+    JointDrop,
+    SampleMethod,
+    VSTFlowMatchingModule,
+    control_token_branches,
+    fixed_sketch_noise,
+)
+from synth_setter.networks import JointSketchDiT
 from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, export_events_onnx
 from synth_setter.render_wclap import SURGE_XT_CLAP_ID
 from synth_setter.sketch import (
@@ -85,8 +93,7 @@ class SolveInput:
     .. attribute :: high
         Upper clamp applied in the graph to a ``value`` input.
     .. attribute :: needs
-        ``None`` for every checkpoint, ``"sketch"`` for sketch checkpoints, or the one
-        sketch group the input belongs to.
+        ``None`` for every checkpoint, ``"sketch"`` for sketch checkpoints.
     """
 
     name: str
@@ -111,7 +118,6 @@ SOLVE_INPUTS: Final = (
     SolveInput("keep_loudness", "value", "int64", 1, needs="sketch"),
     SolveInput("keep_centroid", "value", "int64", 1, needs="sketch"),
     SolveInput("keep_pitch", "value", "int64", 1, needs="sketch"),
-    SolveInput("keep_mel", "value", "int64", 1, needs=MEL_SKETCH_GROUP),
     SolveInput("draw_note", "value", "int64", 0, needs="sketch"),
     SolveInput("note_pitch", "value", "int64", 60, 0, 127, needs="sketch"),
     SolveInput("note_start", "value", "float32", 0.0, 0, 4, needs="sketch"),
@@ -127,10 +133,7 @@ def solve_inputs(sketch: SketchControlSpec | None) -> tuple[SolveInput, ...]:
     :param sketch: The checkpoint's sketch controls, or ``None`` for a baseline checkpoint.
     :returns: The rows of :data:`SOLVE_INPUTS` that apply.
     """
-    have = {None}
-    if sketch is not None:
-        have |= {"sketch", *sketch.layout.group_names}
-    return tuple(row for row in SOLVE_INPUTS if row.needs in have)
+    return tuple(row for row in SOLVE_INPUTS if sketch is not None or row.needs is None)
 
 
 def _dft_kernels(n_fft: int, window: np.ndarray) -> torch.Tensor:
@@ -398,16 +401,20 @@ class Solve(nn.Module):
     """Audio, noise and settings in; the model-space parameter row out.
 
     Positional inputs follow :func:`solve_inputs` for the checkpoint; every ``value`` input
-    is a one-element tensor.
+    is a one-element tensor. The mel sketch group has no input: it is always kept, taken
+    from the sketch clip, with a drawn note too.
 
     .. attribute :: frame_seconds
         Start time of each sketch frame in seconds, for the drawn note.
     .. attribute :: pitch_rows
         Row index of each pitch bin, for the drawn note.
+    .. attribute :: sketch_noise
+        Noise sketch of a joint-sketch checkpoint's unconditional branch; else ``None``.
     """
 
     frame_seconds: torch.Tensor
     pitch_rows: torch.Tensor
+    sketch_noise: torch.Tensor | None
 
     def __init__(
         self,
@@ -415,6 +422,7 @@ class Solve(nn.Module):
         mean: np.ndarray,
         std: np.ndarray,
         method: SampleMethod,
+        joint_drop: JointDrop = "ignore",
     ) -> None:
         """Bind a checkpoint's networks to the front ends and one solver.
 
@@ -422,8 +430,11 @@ class Solve(nn.Module):
         :param mean: Mel mean of the checkpoint's training dataset.
         :param std: Mel standard deviation of that dataset.
         :param method: Solver baked into the graph.
+        :param joint_drop: What the ``keep_*`` inputs of a joint-sketch checkpoint do at 0:
+            nothing, or replace the group with noise. Other checkpoints zero the group.
         """
         super().__init__()
+        self.joint_drop: JointDrop = joint_drop
         self.encoder = model.encoder
         self.field = model.vector_field
         self.sketch_tokens = model.sketch_tokens
@@ -440,6 +451,10 @@ class Solve(nn.Module):
             self.windows = _pool_windows(_MEL_FRAMES, frames)
             self.register_buffer("frame_seconds", torch.arange(frames) / _SKETCH_FRAMES_PER_SECOND)
             self.register_buffer("pitch_rows", torch.arange(SKETCH_PITCH_BINS)[:, None])
+        noise, spec, tokens = None, self.sketch_spec, self.sketch_tokens
+        if spec is not None and tokens is not None and isinstance(self.field, JointSketchDiT):
+            noise = fixed_sketch_noise(tokens, spec.num_frames)
+        self.register_buffer("sketch_noise", noise)
 
     def _integrate(
         self,
@@ -525,10 +540,21 @@ class Solve(nn.Module):
 
             return self._integrate(velocity, given["noise"], settings["steps"])
 
-        groups = spec.layout.group_names
-        keep = torch.stack([settings[f"keep_{group}"] for group in groups], dim=1) > 0
-        with_sketch = tokens(self._controls(given["sketch"], settings), keep)
-        without = tokens.unconditional(1)
+        switches = [
+            torch.ones_like(settings["draw_note"])
+            if group == MEL_SKETCH_GROUP
+            else settings[f"keep_{group}"]
+            for group in spec.layout.group_names
+        ]
+        branches = control_token_branches(
+            field,
+            tokens,
+            self._controls(given["sketch"], settings),
+            torch.stack(switches, dim=1) > 0,
+            self.sketch_noise,
+            self.joint_drop,
+        )
+        with_sketch, without = branches.conditional, branches.unconditional
         sketch = settings["sketch_cfg"] * settings["use_sketch"]
         both = content * settings["use_sketch"]
         content_only = content * (1 - settings["use_sketch"])
@@ -595,6 +621,7 @@ def export_bundle(
     output_dir: Path,
     method: SampleMethod,
     device: str = "auto",
+    joint_drop: JointDrop = "ignore",
 ) -> dict[str, object]:
     """Write ``solve.onnx``, ``events.onnx``, ``state.bin`` and ``manifest.json``.
 
@@ -603,6 +630,7 @@ def export_bundle(
     :param output_dir: Bundle directory; must not exist.
     :param method: Solver baked into ``solve.onnx``.
     :param device: Torch device the model is loaded and traced on; ``auto`` prefers CUDA.
+    :param joint_drop: What the ``keep_*`` inputs of a joint-sketch checkpoint do at 0.
     :returns: The manifest written.
     :raises ValueError: The parameter spec carries no event module.
     """
@@ -616,7 +644,7 @@ def export_bundle(
         ckpt_path, map_location=target, weights_only=False
     ).eval()
     with np.load(local_file(stats_path)) as stats:
-        solve = Solve(model, stats["mean"], stats["std"], method).to(target).eval()
+        solve = Solve(model, stats["mean"], stats["std"], method, joint_drop).to(target).eval()
     output_dir.mkdir(parents=True)
     # The fused attention and encoder-layer operators have no ONNX form.
     fastpath = torch.backends.mha.get_fastpath_enabled()
@@ -676,10 +704,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("output_dir", type=Path, help="Bundle directory to create.")
     parser.add_argument("--solver", choices=sorted(_STEPPERS), default="euler")
     parser.add_argument("--device", default="auto", help="auto: cuda when available, else cpu.")
+    parser.add_argument(
+        "--joint-keep",
+        choices=("ignore", "noise"),
+        default="ignore",
+        help="Joint-sketch checkpoints: a keep_* input at 0 does nothing, or noises the group.",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     manifest = export_bundle(
-        args.ckpt_path, args.stats_path, args.output_dir, args.solver, args.device
+        args.ckpt_path, args.stats_path, args.output_dir, args.solver, args.device, args.joint_keep
     )
     log.info("wrote %s: %s", args.output_dir, json.dumps(manifest["graphs"]))
 

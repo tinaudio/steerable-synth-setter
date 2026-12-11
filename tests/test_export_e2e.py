@@ -32,6 +32,9 @@ _STEPS = 5
 # The graph's float32 mel differs from the float64 dataset mel by up to 7e-3 dB.
 _FEATURE_ATOL = 2e-3
 _GRAPH_ATOL = 2e-5
+_DATA = Path(__file__).parent / "data"
+# Tiny checkpoints written by the full repository: a conditional and a joint-sketch mel model.
+NATIVE = ("native_cond_mel", "native_joint_mel")
 
 
 def _clip() -> np.ndarray:
@@ -63,15 +66,30 @@ def bundles(
     root = tmp_path_factory.mktemp("bundles")
     wanted: list[tuple[str, str, SampleMethod]] = [(path, path, "euler") for path in PATHS]
     wanted.append(("sketch-rk4", "sketch", "rk4"))
+    wanted.extend((name, name, "euler") for name in NATIVE)
+    stats = str(dataset_root / "stats.npz")
     for name, path, method in wanted:
-        checkpoint = trained_runs[path] / "checkpoints" / "last.ckpt"
-        export_bundle(str(checkpoint), str(dataset_root / "stats.npz"), root / name, method)
-    return {name: root / name for name, _, _ in wanted}
+        export_bundle(str(_checkpoint(trained_runs, path)), stats, root / name, method)
+    joint = str(_checkpoint(trained_runs, "native_joint_mel"))
+    export_bundle(joint, stats, root / "native_joint_mel-noise", "euler", joint_drop="noise")
+    return {path.name: path for path in root.iterdir()}
 
 
-def _model(run: Path, method: str) -> VSTFlowMatchingModule:
+def _checkpoint(trained_runs: dict[str, Path], path: str) -> Path:
+    """Return the checkpoint of a trained path or of a full-repository fixture.
+
+    :param trained_runs: Run directory per path.
+    :param path: One of ``PATHS`` or ``NATIVE``.
+    :returns: Checkpoint file.
+    """
+    if path in NATIVE:
+        return _DATA / f"{path}.ckpt"
+    return trained_runs[path] / "checkpoints" / "last.ckpt"
+
+
+def _model(checkpoint: Path, method: str) -> VSTFlowMatchingModule:
     model = VSTFlowMatchingModule.load_from_checkpoint(
-        run / "checkpoints" / "last.ckpt", map_location="cpu", weights_only=False
+        checkpoint, map_location="cpu", weights_only=False
     ).eval()
     model.hparams["sample_method"] = method
     return model
@@ -132,7 +150,7 @@ def _stored_controls(model: VSTFlowMatchingModule, mel: np.ndarray, stats: Path)
 def _reference(run: Path, stats: Path, method: str, controls: torch.Tensor | None = None):
     """Sample with ``sample_batch`` from features made by the repository's own front ends.
 
-    :param run: Training run directory.
+    :param run: Checkpoint file.
     :param stats: The dataset's ``stats.npz``.
     :param method: Solver.
     :param controls: Sketch replacing the extracted one.
@@ -158,7 +176,7 @@ def _reference(run: Path, stats: Path, method: str, controls: torch.Tensor | Non
 
 @pytest.mark.parametrize(
     ("bundle", "path", "method"),
-    [(path, path, "euler") for path in PATHS] + [("sketch-rk4", "sketch", "rk4")],
+    [(path, path, "euler") for path in (*PATHS, *NATIVE)] + [("sketch-rk4", "sketch", "rk4")],
 )
 def test_solve_graph_reproduces_sample_batch_from_raw_audio(
     bundles: dict[str, Path],
@@ -170,39 +188,60 @@ def test_solve_graph_reproduces_sample_batch_from_raw_audio(
 ) -> None:
     session = _session(bundles[bundle])
     state = _state(session, _feeds(session))
-    want = _reference(trained_runs[path], dataset_root / "stats.npz", method)
+    want = _reference(_checkpoint(trained_runs, path), dataset_root / "stats.npz", method)
     assert state.dtype == np.float32 and state.shape == (1, 92)
     np.testing.assert_allclose(state, want, rtol=0, atol=_FEATURE_ATOL)
 
 
-def test_a_drawn_note_replaces_the_extracted_sketch(
-    bundles: dict[str, Path], trained_runs: dict[str, Path], dataset_root: Path
+@pytest.mark.parametrize(("path", "channels"), [("sketch", 386), ("sketch_mel", 514)])
+def test_a_drawn_note_replaces_the_extracted_sketch_and_keeps_the_mel_group(
+    bundles: dict[str, Path],
+    trained_runs: dict[str, Path],
+    dataset_root: Path,
+    path: str,
+    channels: int,
 ) -> None:
-    session = _session(bundles["sketch"])
+    session = _session(bundles[path])
     note = {"note_pitch": 64, "note_start": 0.5, "note_end": 3.0}
     state = _state(
         session, _feeds(session, draw_note=1, note_loudness=0.25, note_centroid=-0.2, **note)
     )
     frames = np.arange(32) / 8
     active = (frames >= note["note_start"]) & (frames < note["note_end"])
-    drawn = np.zeros((1, 386, 32), dtype=np.float32)
+    drawn = np.zeros((1, channels, 32), dtype=np.float32)
     drawn[0, 0] = np.where(active, 0.25, -1.0)
     drawn[0, 1] = np.where(active, -0.2, -1.0)
     drawn[0, NUM_SKETCH_TRACK_ROWS + 3 * note["note_pitch"]] = active
+    if channels > 386:
+        # The mel group has no input: it stays the sketch clip's.
+        stats = dataset_root / "stats.npz"
+        mel = make_spectrogram(torch.from_numpy(_clip()), SAMPLE_RATE).numpy()
+        model = _model(_checkpoint(trained_runs, path), "euler")
+        drawn[:, 386:] = _stored_controls(model, mel, stats)[:, 386:].numpy()
     want = _reference(
-        trained_runs["sketch"], dataset_root / "stats.npz", "euler", torch.from_numpy(drawn)
+        _checkpoint(trained_runs, path),
+        dataset_root / "stats.npz",
+        "euler",
+        torch.from_numpy(drawn),
     )
     np.testing.assert_allclose(state, want, rtol=0, atol=_FEATURE_ATOL)
 
 
 @pytest.mark.parametrize(
-    "settings",
+    ("path", "bundle", "settings"),
     [
-        {"use_content": 0},
-        {"use_sketch": 0},
-        {"use_content": 0, "use_sketch": 0},
-        {"keep_pitch": 0, "keep_loudness": 0},
-        {"content_cfg": 0.5, "sketch_cfg": 4.0, "steps": 7},
+        *(
+            ("sketch", "sketch", settings)
+            for settings in (
+                {"use_content": 0},
+                {"use_sketch": 0},
+                {"use_content": 0, "use_sketch": 0},
+                {"keep_pitch": 0, "keep_loudness": 0},
+                {"content_cfg": 0.5, "sketch_cfg": 4.0, "steps": 7},
+            )
+        ),
+        ("native_joint_mel", "native_joint_mel", {"use_sketch": 0}),
+        ("native_joint_mel", "native_joint_mel", {"use_content": 0}),
     ],
 )
 def test_solve_graph_equals_the_torch_module_for_every_setting(
@@ -210,12 +249,19 @@ def test_solve_graph_equals_the_torch_module_for_every_setting(
     trained_runs: dict[str, Path],
     dataset_root: Path,
     settings: dict[str, float],
+    path: str,
+    bundle: str,
 ) -> None:
-    session = _session(bundles["sketch"])
+    session = _session(bundles[bundle])
     feeds = _feeds(session, **settings)
+    model = _model(_checkpoint(trained_runs, path), "euler")
     with np.load(dataset_root / "stats.npz") as stats:
         solve = Solve(
-            _model(trained_runs["sketch"], "euler"), stats["mean"], stats["std"], "euler"
+            model,
+            stats["mean"],
+            stats["std"],
+            "euler",
+            "noise" if bundle.endswith("-noise") else "ignore",
         )
     with torch.no_grad():
         want = solve(*(torch.from_numpy(feeds[row.name]) for row in solve.inputs)).numpy()
@@ -241,7 +287,7 @@ def test_value_inputs_are_clamped_to_their_declared_range(bundles: dict[str, Pat
     assert low.tobytes() == edge.tobytes()
 
 
-@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("path", (*PATHS, *NATIVE))
 def test_manifest_declares_the_files_and_inputs_the_contract_requires(
     bundles: dict[str, Path], path: str
 ) -> None:
@@ -276,9 +322,10 @@ def test_manifest_declares_the_files_and_inputs_the_contract_requires(
             integer = graph_input.type == "tensor(int64)"
             assert integer or graph_input.type == "tensor(float)"
             assert isinstance(row["default"], int if integer else float)
-    names = set(declared)
-    assert ("sketch" in names) == (path != "baseline")
-    assert ("keep_mel" in names) == (path == "sketch_mel")
+    # Every sketch checkpoint, with a mel group or not, declares the released v3 bundle's inputs.
+    v3_inputs = json.loads((_DATA / "sound_match_model_v3_inputs.json").read_text())
+    assert ("sketch" in declared) == (path != "baseline")
+    assert (manifest["inputs"] == v3_inputs) == (path != "baseline")
 
     events = onnxruntime.InferenceSession(
         bundle / "events.onnx", providers=["CPUExecutionProvider"]
@@ -305,3 +352,28 @@ def test_solve_graph_carries_no_per_node_exporter_metadata(bundles: dict[str, Pa
             assert not node.metadata_props
             graphs.extend(a.g for a in node.attribute if a.type == onnx.AttributeProto.GRAPH)
     assert nodes > len(model.graph.node)
+
+
+def test_keep_inputs_of_a_joint_sketch_bundle_do_nothing_by_default(
+    bundles: dict[str, Path],
+) -> None:
+    session = _session(bundles["native_joint_mel"])
+    kept = _state(session, _feeds(session))
+    dropped = _state(session, _feeds(session, keep_pitch=0, keep_loudness=0, keep_centroid=0))
+    assert dropped.tobytes() == kept.tobytes()
+
+
+def test_keep_inputs_of_a_joint_sketch_bundle_noise_the_group_when_exported_so(
+    bundles: dict[str, Path], dataset_root: Path
+) -> None:
+    session = _session(bundles["native_joint_mel-noise"])
+    feeds = _feeds(session, keep_pitch=0, keep_loudness=0)
+    model = _model(_DATA / "native_joint_mel.ckpt", "euler")
+    with np.load(dataset_root / "stats.npz") as stats:
+        solve = Solve(model, stats["mean"], stats["std"], "euler", "noise")
+    with torch.no_grad():
+        want = solve(*(torch.from_numpy(feeds[row.name]) for row in solve.inputs)).numpy()
+    state = _state(session, feeds)
+    # The random fixture follows its sketch weakly: a tenth of the usual tolerance and floor.
+    np.testing.assert_allclose(state, want, rtol=0, atol=_GRAPH_ATOL / 10)
+    assert np.abs(state - _state(session, _feeds(session))).max() > _GRAPH_ATOL
