@@ -9,16 +9,20 @@ Usage::
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from collections.abc import Generator, Mapping
 from importlib import import_module
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from synth_setter.params import ParameterValue, require_scalar_synth_params
+
+if TYPE_CHECKING:
+    from synth_setter.render_wclap import WclapRenderer
 
 # Surge's legacy automation scale is load-bearing for saved host parameter values.
 _SURGE_INT_NORMALIZED_OFFSET = 0.005
@@ -28,6 +32,9 @@ _SURGEPY_NATIVE_CHANNELS = 2
 # git never abbreviates below seven digits, so a shorter stamp cannot name a commit.
 _MIN_ABBREVIATED_COMMIT = 7
 _HEX_DIGITS = frozenset("0123456789abcdef")
+
+# Written into a rendered audio directory by a backend that records what rendered it.
+RENDER_PROVENANCE_FILENAME = "render_provenance.json"
 
 # Engine build, baseline patch bytes, and patch parameter count the identities below
 # were enumerated against; a render refuses to run when any of them drifts.
@@ -199,6 +206,32 @@ class NonFiniteAudioError(ValueError):
     """Rendered audio contained NaN or infinity."""
 
 
+class WclapConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions live on Fields.
+    """Where the WCLAP backend finds its module and Node, and how it pins randomness."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    module_path: str = Field(
+        default="wclap/module.wasm",
+        description=(
+            "The golden bundle's ``module.wasm`` (``make wclap-module``); a relative path "
+            "resolves against the working directory of the rendering process."
+        ),
+    )
+    node_path: str = Field(
+        default="node", description="Node.js executable to spawn: a path or a PATH name."
+    )
+    seed: int | None = Field(
+        default=0,
+        ge=0,
+        lt=2**31,
+        description=(
+            "Seed of the wall-clock instant and random bytes the plugin reads, both reset "
+            "before every render; ``None`` gives it the real clock and entropy, as openDAW does."
+        ),
+    )
+
+
 class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions live on Fields.
     """Audio format, note velocity, and Surge patch identity shared by every render."""
 
@@ -218,6 +251,18 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
     )
     synth_version: str = Field(
         description="SurgePy build the installed extension must report before any render."
+    )
+    backend: Literal["surgepy", "wclap"] = Field(
+        default="surgepy",
+        description=(
+            "Engine that renders: native SurgePy, or the Surge XT WCLAP hosted by openDAW's "
+            "bridge in a Node process. The WCLAP has no file access, so a patch that needs "
+            "wavetables or other Surge factory content renders wrong there."
+        ),
+    )
+    wclap: WclapConfig = Field(
+        default_factory=lambda: WclapConfig(),
+        description="Settings only ``backend='wclap'`` reads.",
     )
 
     @classmethod
@@ -400,23 +445,14 @@ class SurgePyRenderer:
     independent of one another.
 
     .. attribute :: sample_rate
-
        Render sample rate in Hz.
-
     .. attribute :: channels
-
        Requested output channel count.
-
     .. attribute :: signal_duration_seconds
-
        Duration of each rendered sample.
-
     .. attribute :: plugin_state_path
-
        Absolute path of the baseline ``.fxp`` patch.
-
     .. attribute :: synth
-
        Fresh native engine used by the current render.
     """
 
@@ -752,6 +788,20 @@ def _write_params_csv(
     df.to_csv(path)
 
 
+def make_renderer(config: RenderConfig) -> SurgePyRenderer | WclapRenderer:
+    """Build the renderer ``config.backend`` names.
+
+    :param config: Audio format, Surge patch identity and backend.
+    :returns: Renderer whose ``render`` takes spec parameters and one note.
+    """
+    if config.backend == "wclap":
+        # Lazy import: the default backend needs no part of the Node host.
+        from synth_setter.render_wclap import WclapRenderer
+
+        return WclapRenderer(config)
+    return SurgePyRenderer(config)
+
+
 def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig) -> None:
     """Render every staged prediction row and its target to ``sample_<i>`` directories.
 
@@ -775,7 +825,7 @@ def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig
 
     spec = SURGE_SIMPLE_PARAM_SPEC
     output_dir.mkdir(parents=True, exist_ok=True)
-    renderer = SurgePyRenderer(config)
+    renderer = make_renderer(config)
 
     # Glob order defines the sample numbering.
     pred_files = [path for path in pred_dir.glob("pred-*.pt") if path.is_file()]
@@ -833,6 +883,11 @@ def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig
             )
 
         current_offset += pred_params.shape[0]
+
+    provenance = getattr(renderer, "provenance", None)
+    if provenance is not None:
+        # Beside the audio, so every clip names the bridge commit, module and seed it came from.
+        (output_dir / RENDER_PROVENANCE_FILENAME).write_text(json.dumps(provenance, indent=2))
 
 
 def main(argv: list[str] | None = None) -> None:

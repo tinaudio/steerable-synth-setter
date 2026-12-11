@@ -10,7 +10,8 @@ import pandas as pd
 import pytest
 import torch
 
-from tests.conftest import PRESET_OVERRIDE, read_metrics
+from synth_setter.render import RENDER_PROVENANCE_FILENAME
+from tests.conftest import PRESET_OVERRIDE, WCLAP_OVERRIDES, read_metrics
 
 pytestmark = pytest.mark.requires_surgepy
 
@@ -60,6 +61,20 @@ def test_probe_writes_renders_audio_metrics_and_sketch_adherence(
         assert bool(aggregated["mean"].map(math.isfinite).all())
         adherence = json.loads((condition / "metrics" / "sketch_adherence.json").read_text())
         assert adherence and all(math.isfinite(value) for value in adherence.values())
+
+
+@pytest.mark.requires_wclap
+def test_probe_renders_and_scores_through_the_wclap_backend(
+    run_training: Callable[..., Path],
+) -> None:
+    run = run_training("sketch_mel", *_SHORT, *_PROBE_ON, *WCLAP_OVERRIDES)
+    probe_dir = run / "val_audio_probe" / "step-6"
+    _wait_for(probe_dir / "metrics" / "sketch_adherence.json")
+
+    assert len(sorted((probe_dir / "audio").glob("sample_*/pred.wav"))) == 2
+    assert (probe_dir / "audio" / RENDER_PROVENANCE_FILENAME).is_file()
+    aggregated = pd.read_csv(probe_dir / "metrics" / "aggregated_metrics.csv", index_col=0)
+    assert bool(aggregated["mean"].map(math.isfinite).all())
 
 
 def test_probe_does_not_change_the_training_run(probe_runs: dict[str, Path]) -> None:

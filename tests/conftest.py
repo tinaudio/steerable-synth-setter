@@ -3,6 +3,7 @@
 import csv
 import importlib.util
 import os
+import shutil
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -19,23 +20,57 @@ PATHS = ("baseline", "sketch", "sketch_mel")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # The config names the preset relative to the repo root; tests run from anywhere.
 PRESET_OVERRIDE = f"render.plugin_state_path={REPO_ROOT / 'presets' / 'surge-simple.fxp'}"
+# What the wclap tests render with: the golden module.wasm (`make wclap-module`), the
+# openDAW bridge bundle (`make wclap-bridge`) and Node.js.
+WCLAP_MODULE = os.environ.get(
+    "SYNTH_SETTER_WCLAP_MODULE", str(REPO_ROOT / "wclap" / "module.wasm")
+)
+NODE = os.environ.get("SYNTH_SETTER_NODE", "node")
+WCLAP_OVERRIDES = (
+    "render.backend=wclap",
+    f"render.wclap.module_path={WCLAP_MODULE}",
+    f"render.wclap.node_path={NODE}",
+)
+# Set in CI, where a machine without Node or the module is a broken job, not a skip.
+_REQUIRE_WCLAP_ENV = "SYNTH_SETTER_REQUIRE_WCLAP"
 
 # The tiny model gains nothing from more threads, and an unbounded pool oversubscribes
 # shared runners.
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 
 
+def _wclap_unavailable() -> str | None:
+    """Name what the wclap backend lacks on this machine.
+
+    :returns: Skip reason, or ``None`` when Node, the module and the bridge bundle exist.
+    """
+    if shutil.which(NODE) is None:
+        return f"Node.js {NODE!r} not found (set SYNTH_SETTER_NODE)"
+    if not Path(WCLAP_MODULE).is_file():
+        return f"{WCLAP_MODULE} does not exist (run `make wclap-module`)"
+    if not (REPO_ROOT / "third_party" / "opendaw" / "opendaw-bridge.mjs").is_file():
+        return "the openDAW bridge bundle is not built (run `make wclap-bridge`)"
+    return None
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Skip rendering tests where the SurgePy native extension is not installed.
+    """Skip rendering tests whose engine is not available on this machine.
 
     :param items: Collected tests.
+    :raises pytest.UsageError: The wclap backend is required here and unavailable.
     """
-    if importlib.util.find_spec("surgepy") is not None:
-        return
-    skip = pytest.mark.skip(reason="surgepy is not installed")
+    unavailable = {}
+    if importlib.util.find_spec("surgepy") is None:
+        unavailable["requires_surgepy"] = "surgepy is not installed"
+    wclap_reason = _wclap_unavailable()
+    if wclap_reason is not None:
+        if os.environ.get(_REQUIRE_WCLAP_ENV):
+            raise pytest.UsageError(f"{_REQUIRE_WCLAP_ENV} is set, but {wclap_reason}")
+        unavailable["requires_wclap"] = wclap_reason
     for item in items:
-        if "requires_surgepy" in item.keywords:
-            item.add_marker(skip)
+        for marker, reason in unavailable.items():
+            if marker in item.keywords:
+                item.add_marker(pytest.mark.skip(reason=reason))
 
 
 @pytest.fixture(scope="session")

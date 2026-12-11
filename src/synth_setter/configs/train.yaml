@@ -170,6 +170,16 @@ training:
 
 # SurgePy render settings used by the probe and by eval.
 render:
+  # surgepy | wclap. wclap renders through the Surge XT WCLAP hosted by openDAW's bridge in
+  # a Node process (README, "WCLAP render backend"). The WCLAP has no file access: a patch
+  # needing wavetables or factory content renders wrong.
+  backend: surgepy
+  wclap:
+    # The golden bundle's module.wasm, written by `make wclap-module`.
+    module_path: wclap/module.wasm
+    node_path: node
+    # Seeds the clock and random bytes the plugin reads, per render; null is the real ones.
+    seed: 0
   plugin_state_path: presets/surge-simple.fxp
   synth_version: 1.3.master.f7b97c68
   sample_rate: 44100

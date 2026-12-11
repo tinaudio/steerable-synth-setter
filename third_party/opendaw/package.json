@@ -1,0 +1,15 @@
+{
+  "name": "synth-setter-opendaw-bridge",
+  "private": true,
+  "description": "Build-time pins for third_party/opendaw/opendaw-bridge.mjs",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@opendaw/lib-dsp": "0.0.103",
+    "@opendaw/lib-std": "0.0.90",
+    "esbuild": "0.28.2"
+  }
+}

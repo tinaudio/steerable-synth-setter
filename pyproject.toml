@@ -8,6 +8,13 @@ version = "11.0.0"
 description = "Flow-matching synthesiser parameter inference from audio, with and without sketch conditioning."
 authors = [{name = "Khaled Tinubu"}, {name = "tinaudio"}]
 readme = "README.md"
+license-files = [
+  "LICENSE",
+  "NOTICE",
+  "third_party/opendaw/LICENSE",
+  "third_party/licenses/synth-permutations-MIT.txt",
+  "third_party/licenses/flash-foley-MIT.txt",
+]
 requires-python = ">=3.12,<3.13"
 dependencies = [
   # model and training loop
@@ -110,7 +117,7 @@ where = ["src"]
 "" = "src"
 
 [tool.setuptools.package-data]
-"synth_setter" = ["configs/**/*.yaml"]
+"synth_setter" = ["configs/**/*.yaml", "wclap_host/*.mjs"]
 
 [tool.pytest.ini_options]
 addopts = [
@@ -126,6 +133,7 @@ markers = [
   "slow: slow tests",
   "gpu: tests requiring a GPU",
   "requires_surgepy: requires the pinned surgepy native extension (auto-skipped when it is not importable)",
+  "requires_wclap: requires Node.js and the golden module.wasm from `make wclap-module` (auto-skipped otherwise)",
 ]
 minversion = "6.0"
 testpaths = "tests/"

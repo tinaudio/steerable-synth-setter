@@ -47,7 +47,30 @@ jobs:
       # The first run builds SurgePy from source; the uv cache keeps the wheel afterwards.
       - name: Install
         run: uv sync --frozen --extra cpu
-      # Training, evaluation, SurgePy rendering, the audio probe and seeded determinism.
-      # The compiled-path regression test needs a CUDA GPU: run `make test-gpu` on one.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      # Bundles the vendored openDAW bridge with pinned npm packages; no openDAW checkout.
+      - name: Build the openDAW bridge bundle
+        run: make wclap-bridge
+      - name: Cache the WCLAP module
+        id: wclap-module
+        uses: actions/cache@v4
+        with:
+          path: wclap/module.wasm
+          # The pinned digest lives in render_wclap.py, so a new pin misses the cache.
+          key: wclap-module-${{ hashFiles('src/synth_setter/render_wclap.py') }}
+      # The golden module is an asset of this repository's release wclap-module-v1;
+      # make wclap-module checks it against the digest render_wclap.py pins.
+      - name: Download the WCLAP module
+        if: steps.wclap-module.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make wclap-module
+      # Training, evaluation, SurgePy and WCLAP rendering, the audio probe and seeded
+      # determinism. The compiled-path regression test needs a CUDA GPU: `make test-gpu`.
       - name: Pytest
+        env:
+          # Node, the bridge bundle and the module are all here: a WCLAP skip is a failure.
+          SYNTH_SETTER_REQUIRE_WCLAP: "1"
         run: uv run --no-sync pytest -m "not gpu" -ra

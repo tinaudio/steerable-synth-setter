@@ -1,0 +1,41 @@
+synth-setter
+Copyright (C) 2025 tinaudio
+Licensed under the GNU General Public License, version 3 (LICENSE).
+
+This repository derives from, and contains code adapted from, two MIT-licensed projects.
+Their copyright and permission notices are kept in third_party/licenses/:
+
+  synth-permutations      https://github.com/ben-hayes/synth-permutations
+                          Copyright (c) 2025 Ben Hayes. MIT License
+                          (third_party/licenses/synth-permutations-MIT.txt).
+                          The audio-conditioned flow-matching inversion model, its
+                          training and evaluation code, and the Surge XT dataset
+                          generation this repository extends (Hayes et al.).
+  flash-foley             https://github.com/ZacharyNovack/flash-foley
+                          Copyright (c) 2023 Stability AI. MIT License
+                          (third_party/licenses/flash-foley-MIT.txt).
+                          The control conditioning and the loudness front end follow
+                          this code (Novack et al.).
+
+This repository also contains, under third_party/opendaw/src/, an exact copy of eight
+source files, at their openDAW paths.
+
+Seven are upstream openDAW, unmodified, licensed under the GNU Affero General Public
+License, version 3 or later (third_party/opendaw/LICENSE):
+
+  openDAW                 https://github.com/andremichelle/openDAW
+                          at commit fc90484e77423376f0895c0faadb895d0baa65a0.
+                          Copyright openDAW authors (André Michelle). AGPL-3.0-or-later.
+                          wclap-bridge.ts (WclapBridges) and the six files it imports:
+                          clap-abi.ts, trampoline.ts, wasi-shim.ts, base64.ts, utf8.ts,
+                          engine-exports.ts.
+  @opendaw/lib-std        Fetched from npm at build time (third_party/opendaw/package.json)
+                          and inlined into the bridge bundle. AGPL-3.0-or-later.
+
+The eighth, BridgeRender.ts, is not part of openDAW and not covered by the AGPL: it is
+code of tinaudio/webdaw-sound-match (packages/app/studio/src/sound-match/BridgeRender.ts),
+copied unmodified, licensed as this repository is (LICENSE).
+
+The WCLAP module (module.wasm) that render.backend=wclap runs is not part of this
+repository. It is a build of Surge XT (GPL-3.0); its LICENSE, NOTICES.md and licenses/
+are distributed with it.

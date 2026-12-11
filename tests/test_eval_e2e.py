@@ -8,7 +8,7 @@ import pytest
 from hydra.errors import InstantiationException
 
 from synth_setter.eval import evaluate
-from tests.conftest import PATHS, PRESET_OVERRIDE, compose_cfg
+from tests.conftest import PATHS, PRESET_OVERRIDE, WCLAP_OVERRIDES, compose_cfg
 
 
 def _eval_cfg(path: str, run_dir: Path, dataset_root: Path, output_dir: Path, *overrides: str):
@@ -94,9 +94,18 @@ def test_unknown_sample_method_is_rejected_before_sampling(
         evaluate(cfg)
 
 
-@pytest.mark.requires_surgepy
+@pytest.mark.parametrize(
+    "backend_overrides",
+    [
+        pytest.param((), marks=pytest.mark.requires_surgepy, id="surgepy"),
+        pytest.param(WCLAP_OVERRIDES, marks=pytest.mark.requires_wclap, id="wclap"),
+    ],
+)
 def test_predict_mode_renders_and_scores_audio(
-    trained_runs: dict[str, Path], dataset_root: Path, tmp_path: Path
+    trained_runs: dict[str, Path],
+    dataset_root: Path,
+    tmp_path: Path,
+    backend_overrides: tuple[str, ...],
 ) -> None:
     cfg = _eval_cfg(
         "sketch_mel",
@@ -107,6 +116,7 @@ def test_predict_mode_renders_and_scores_audio(
         "evaluation.render_vst=true",
         "evaluation.compute_metrics=true",
         PRESET_OVERRIDE,
+        *backend_overrides,
     )
 
     evaluate(cfg)

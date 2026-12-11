@@ -187,3 +187,12 @@ wandb/
 
 # Local training/eval metrics artifact (written by runs, never committed)
 metrics/
+
+# The golden WCLAP module.wasm (make wclap-module); never committed
+/wclap/
+
+# Output of scripts/build_wclap_module.sh; never committed
+/wclap-build/
+
+# Built by make wclap-bridge from third_party/opendaw/src; never committed
+/third_party/opendaw/opendaw-bridge.mjs

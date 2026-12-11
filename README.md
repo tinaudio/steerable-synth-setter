@@ -179,6 +179,97 @@ costs four; it applies to training-time validation and to evaluating an existing
 Run training and evaluation from the repository root: `render.plugin_state_path` names
 `presets/surge-simple.fxp` relative to the working directory.
 
+## WCLAP render backend (optional)
+
+`render.backend=wclap` renders through the Surge XT **WCLAP** (the CLAP plugin compiled to
+WebAssembly, Surge XT 1.3.4) instead of SurgePy. The default is `surgepy`, and nothing
+changes unless you set it.
+
+The plugin is hosted by openDAW's own code, not a re-implementation of it: `WclapBridges`
+(openDAW's CLAP host) driven by `BridgeRender.render` (the render stage of openDAW's Sound
+Match), both vendored from the openDAW fork under `third_party/opendaw/`. One warm Node.js process
+per renderer (`src/synth_setter/wclap_host/host.mjs`) runs them; `WclapRenderer`
+(`render_wclap.py`) talks to it over stdin/stdout. Every render is a fresh plugin instance.
+
+```bash
+# 1. Node.js 22 or later (tested with 26.14). Not on PATH? Name it with render.wclap.node_path.
+# 2. The openDAW bridge bundle, built once from third_party/opendaw/src (needs npm):
+make wclap-bridge
+# 3. The golden bundle's module.wasm, written to wclap/module.wasm (6.8 MB, not committed):
+make wclap-module WCLAP_ARCHIVE=/path/to/surge-xt-1.3.4.wclap.tgz   # or, without an archive,
+make wclap-module                                                   # from this repo's release wclap-module-v1
+synth-setter-eval experiment=sketch_mel ckpt_path=/path/to/last.ckpt \
+    datamodule.dataset_root=/path/to/dataset \
+    mode=predict evaluation.render_vst=true evaluation.compute_metrics=true \
+    render.backend=wclap
+```
+
+The renderer refuses any `module.wasm` whose SHA-256 is not the golden bundle's
+(`WCLAP_MODULE_SHA256` in `render_wclap.py`), and any patch other than the pinned base
+patch. It never falls back to SurgePy. A rendered audio directory gets a
+`render_provenance.json` naming the openDAW commit, the module digest, the seed and the
+Node version.
+
+**No file access, so no factory content.** The module imports no call that opens a
+file, and the host gives it none. Surge's factory content (wavetables, anything under its
+data directory) is unreachable: **a patch that needs a wavetable or other factory content
+renders wrong, without an error.** The shipped base patch was checked: scene A's three
+oscillators are Modern (type 8) and scene B's are Classic (type 0), no oscillator is
+Wavetable or Window, the patch embeds no wavetable, and no parameter in the spec changes
+an oscillator type. That is why the patch is pinned by SHA-256.
+
+**Determinism.** Surge starts its oscillators at random phases, seeded from the wall
+clock's whole seconds; SurgePy therefore differs from render to render. The host replaces
+the clock and the random bytes the plugin reads and resets both before every render from
+`render.wclap.seed` (default 0), so a render is a function of the module, the patch, the
+parameters, the note and the seed: bit-identical in one process, across processes, and
+whatever was rendered before it. Different seeds give different phase draws, spread like
+SurgePy's own (below). `render.wclap.seed=null` gives the plugin the real clock and
+entropy, as openDAW does.
+
+**Parity with SurgePy** is measured, not bit-equal (`tests/test_render_wclap.py`, note
+60, 3 s, seeds 0-7 against 12 SurgePy renders per patch): the pitch is identical for
+every seed, each seed's loudness envelope correlates at 0.98 or better with a SurgePy
+render, and loudness and spectral centroid spread over the same range in both engines
+(base patch: -22.6 to -14.9 dB against -21.7 to -15.9 dB). The note onset lands up to 31
+samples later than SurgePy's, because the plugin applies a note at its next 32-sample
+block and the SurgePy renderer realigns its output; the WCLAP output is left as openDAW
+renders it.
+
+**Cost.** About 2.8 times SurgePy per 4 s clip once the host is warm (425 ms against
+150 ms, measured side by side on one loaded machine), plus about one second, once per
+renderer, to start Node and compile the module. The host is restarted after 500 renders
+or above 1 GB of memory.
+
+**Failures.** A request openDAW's `BridgeRender` refuses (an unknown parameter id, a value
+outside the plugin's range, more than 128 notes on one frame) raises `ValueError` and the
+host stays up. A plugin failure raises `WclapRenderError` and the host is replaced. A host
+that dies or does not answer (30 s for its first reply, 10 s after) is restarted and the
+render retried once.
+
+### Protocol parity with the openDAW bridge host
+
+The plugin is driven by `BridgeRender.render` itself, so the sequence below is openDAW's
+code path, not a port kept in step by hand:
+
+| Step | What the host does |
+| --- | --- |
+| State | The base patch's `sub3` chunk is handed over before the load: `clap.state` load runs before `activate` and `start_processing` |
+| Parameters | One `PARAM_VALUE` per id (cookie 0; note id, port, channel, key -1), delivered in discarded 128-frame settling calls: `max(1, ceil(n / 128))` calls, at most 128 events a call |
+| Notes | Built as openDAW's Sound Match builds them (`events.mjs`): note on at `floor(start * rate)`, note off at `ceil(end * rate)`, both clamped to the last frame, release velocity 0; channel 0, port 0, note id -1. The render is split at each note's frame, so a note is at time 0 of its call; more than 128 notes on one frame are refused |
+| Render | Plain process calls of at most 128 frames; only these are kept |
+| End | `saveState` (a `clap.params` flush when one is pending, then `clap.state` save), then release: `stop_processing`, `deactivate`, `destroy` |
+
+What differs from openDAW running the same code: Node's V8 instead of a browser's; the
+seeded clock and random bytes above (openDAW runs with real ones; `seed=null` matches
+it); and no browser around the worker. One bridge behaviour to know about: it does not
+send a parameter event whose value equals what the plugin already reports for that id.
+
+Between Python and the host, a frame is `WCL1`, a little-endian u32 header length, a JSON
+header, then `payloadBytes` raw bytes. The render request body is openDAW's
+`BridgeRender.Events` as it is; the reply carries the left then the right channel as
+float32. `host.mjs` documents every message.
+
 ## Tests
 
 ```bash
@@ -189,6 +280,10 @@ make format     # pre-commit: ruff, pyright, pydoclint, typing lint, ...
 
 The tests write a tiny dataset with the production column layout at test time and train
 a small model with `debug=smoke`. Rendering tests skip when SurgePy is not installed.
+The WCLAP tests skip unless Node.js is found (`SYNTH_SETTER_NODE`, default `node` on
+PATH), the bridge bundle is built (`make wclap-bridge`) and `wclap/module.wasm` exists
+(`make wclap-module`, or `SYNTH_SETTER_WCLAP_MODULE`).
+CI has all three and fails instead of skipping.
 
 ## What to know before trusting a number
 
@@ -208,6 +303,23 @@ a small model with `debug=smoke`. Rendering tests skip when SurgePy is not insta
 - **Checkpoints from the full repository do not load here.** The weights are compatible
   (state-dict keys are unchanged) but the pickled hyperparameters name modules that no
   longer exist: extract `state_dict` and load it into a freshly built model.
+
+## Licences
+
+- This repository's own code is licensed under the **GNU GPL, version 3** (`LICENSE`).
+- `third_party/opendaw/src/` is an exact copy of eight files of the openDAW fork (interim, until the fork merges into this repository). Seven are upstream
+  openDAW (`WclapBridges` and what it imports), licensed under the **GNU AGPL, version 3
+  or later** (`third_party/opendaw/LICENSE`). The eighth, `BridgeRender.ts`, is fork-only
+  code, not part of openDAW and not under the AGPL: it carries this repository's licence.
+- **Combined work.** With `render.backend=wclap`, this repository's code
+  (`render_wclap.py`, `wclap_host/host.mjs`, `BridgeRender.ts`) runs together with the AGPL
+  bridge. Section 13
+  of the GPLv3 permits that combination; the openDAW part stays under the AGPL, and the
+  AGPL's section 13 (offering the source to users who interact with the program over a
+  network) applies to the combination. With the default `render.backend=surgepy` none of
+  the AGPL code is loaded.
+- The WCLAP module the backend runs (`module.wasm`, not committed) is a build of Surge XT
+  (GPL-3.0); its licence texts and notices travel with it.
 
 ## Where everything else went
 
