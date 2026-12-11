@@ -196,3 +196,6 @@ metrics/
 
 # Built by make wclap-bridge from third_party/opendaw/src; never committed
 /third_party/opendaw/opendaw-bridge.mjs
+
+# Written by scripts/parity_matrix.py
+/parity-out/

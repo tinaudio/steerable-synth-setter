@@ -1,0 +1,29 @@
+{
+  "command": "python scripts/parity_matrix.py --daw ../daw-checkout --original-python ../full-repo-checkout/.venv/bin/python --write-record --no-cuda --out parity-out",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "full repository": {
+    "commit": "ef8e4659d5482b10265d54eff5d743c34fdd596b",
+    "torch": "2.11.0+cu128"
+  },
+  "sources": {
+    "checkpoint": {
+      "uri": "hf://khaledtin/surge-browser-comparison@16be86f391829413923322ff9f2185a5bad4d69c/checkpoints/simple-sketch/model.ckpt",
+      "sha256": "87a0fcb20f9efbcb56fffc6e3ee6e1c8743c47013c297e33516b472543468c07"
+    },
+    "stats": {
+      "uri": "hf://khaledtin/surge-browser-comparison@16be86f391829413923322ff9f2185a5bad4d69c/checkpoints/simple-sketch/stats.npz",
+      "sha256": "c0c45d75a8b77004b3802c761bc77b5b34e7709a08343b2cf70fee04b7f52a19"
+    },
+    "reference.wav": {
+      "sha256": "66189da640d248748baea80e248a8c4e7642f1f7bc39bb2ab6914090ef7e818c"
+    },
+    "noise": {
+      "sha256": "f879f105508ff9353da3fbe88aeee353c0525faef24e45cefe283d08f69f25f4",
+      "seed": 17
+    },
+    "parity_original.py": {
+      "sha256": "47575f7c5a6d126706ced3c6a5823c086823bdb6d30f320b26fb5320752ba217"
+    }
+  },
+  "sha256": "0e19e2a132019c45c38b7ab0dbcdb103670718c7748725c03e9705ac66b2670a"
+}

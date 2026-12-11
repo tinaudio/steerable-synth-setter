@@ -9,6 +9,9 @@ model, optionally conditioned on a time-varying sketch of the sound.
 | `sketch`     | loudness, spectral centroid, pitch activation |
 | `sketch_mel` | the same plus a pooled-mel group              |
 
+From a fresh clone on macOS to the tests, a demo bundle and the studio, step by step:
+`LOCAL-QUICKSTART.md`.
+
 ## Install
 
 ```bash
@@ -303,6 +306,39 @@ is `auto` by default: CUDA when available, else CPU.
   to 2e-3 against `sample_batch` and to 2e-5 against the torch module.
 - `solve.onnx` has no float64: onnxruntime-web's WebGPU build has no float64 kernels. Per-node
   exporter metadata is stripped, so its size does not depend on the torch build.
+
+## Parity
+
+`scripts/parity_matrix.py` predicts one sound from one seed along every path and compares them.
+It reads the sound, the noise generator and the demo's records from a checkout of the DAW
+repository, exports the demo checkpoint's Euler bundle if `parity-out/bundle-euler` is absent,
+and writes `parity-out/matrix.md`.
+
+```bash
+python scripts/parity_matrix.py --daw ../webdaw-sound-match
+```
+
+| Leg | What runs |
+| --- | --- |
+| `original-ckpt` | The checkpoint under the full repository's code: live with `--original-python`, else `tests/data/parity_original_rk4.npz` |
+| `demo` | The demo's v1 bundle (`--v1-bundle`) and the records it published |
+| `converted-ckpt` | The same checkpoint as this repository loads it, in torch |
+| `v2-onnx` | The exported bundle under onnxruntime; under onnxruntime-web with `--browser` |
+
+| Pair | Tolerance |
+| --- | --- |
+| `original-ckpt` ~ `converted-ckpt`, live | 0 |
+| any two graphs, or a record made elsewhere | 1e-5 |
+| dataset features ~ the graph's front ends | 1e-3 |
+
+- Rows with a tolerance run torch on the CPU, 20 steps by default (`--steps`); one outside its
+  tolerance makes the exit code 1. With a GPU the torch rows run again on it and are reported
+  without a verdict.
+- A row whose files are absent is listed under "Not run".
+- `tests/data/parity_original_rk4.json` holds the command and source digests that made the
+  record; the script refuses the record on another sound, noise, checkpoint or statistics.
+- With the WCLAP module built, the Euler legs are rendered to `parity-out/samples/`,
+  `samples.lance` and `samples.zip`.
 
 ## Tests
 

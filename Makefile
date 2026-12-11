@@ -21,7 +21,7 @@ wclap-module: ## Write wclap/module.wasm, the module render.backend=wclap runs
 	else \
 		gh release download $(WCLAP_RELEASE) --pattern module.wasm --dir wclap --clobber; \
 	fi
-	echo "$(WCLAP_MODULE_SHA256)  wclap/module.wasm" | sha256sum --check
+	echo "$(WCLAP_MODULE_SHA256)  wclap/module.wasm" | shasum -a 256 --check
 
 wclap-module-build: ## Rebuild module.wasm from pinned sources, twice, and compare with the pin: OPENDAW=<path>
 	scripts/build_wclap_module.sh "$(OPENDAW)"
