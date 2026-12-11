@@ -7,6 +7,8 @@ defaults:
   - logger: csv # or `logger=wandb`
   - hydra: default
   - experiment: null
+  # warm_start=interfaces_300k: partial warm start of the modality interfaces
+  - warm_start: null
   # debug=smoke: CPU-sized model for the tests
   - debug: null
 
@@ -165,6 +167,11 @@ training:
   # Hold each validation until its probe is rendered and logged. Off, a probe renders while
   # training continues; a validation waits only for a previous probe still running.
   val_audio_probe_blocking: false
+  # Partial warm start: copy the checkpoint's tensors under these state-dict prefixes into the
+  # fresh model; every other tensor, the optimizer and the schedule start fresh. See warm_start/.
+  init_checkpoint: null
+  init_checkpoint_sha256: null
+  init_checkpoint_include: null
 
 # Render settings for the probe and eval.
 render:

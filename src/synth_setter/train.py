@@ -5,6 +5,7 @@ Typical usage::
     synth-setter-train experiment=sketch_mel datamodule.dataset_root=/data/dataset
 """
 
+import hashlib
 import logging
 import signal
 from collections.abc import Iterator
@@ -71,6 +72,58 @@ def _val_audio_probe(cfg: DictConfig) -> Callback | None:
     )
 
 
+def _warm_start(model: LightningModule, cfg: DictConfig) -> None:
+    """Copy a checkpoint's tensors under ``training.init_checkpoint_include`` into ``model``.
+
+    Every other tensor keeps its fresh value; optimizer and loop state are not read.
+
+    :param model: Freshly instantiated model.
+    :param cfg: Train config carrying the ``training.init_checkpoint*`` settings.
+    :raises ValueError: The settings are incomplete or combined with ``ckpt_path``, the digest
+        differs, or a prefix matches no checkpoint tensor.
+    :raises RuntimeError: The checkpoint and the model disagree on the keys under a prefix.
+    """
+    source = OmegaConf.select(cfg, "training.init_checkpoint")
+    if source is None:
+        return
+    include = OmegaConf.select(cfg, "training.init_checkpoint_include")
+    if not include:
+        raise ValueError("training.init_checkpoint needs training.init_checkpoint_include")
+    if cfg.get("ckpt_path"):
+        raise ValueError("training.init_checkpoint cannot be combined with ckpt_path")
+    path = local_file(source)
+    expected = OmegaConf.select(cfg, "training.init_checkpoint_sha256")
+    if expected is not None:
+        sha256 = hashlib.sha256()
+        with Path(path).open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                sha256.update(block)
+        if sha256.hexdigest() != expected:
+            raise ValueError(f"{source} has SHA-256 {sha256.hexdigest()}, expected {expected}")
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    model.on_load_checkpoint(checkpoint)
+    loaded = checkpoint["state_dict"]
+    fresh = model.state_dict()
+    state = dict(fresh)
+    coverage = []
+    for prefix in include:
+        group = {name: tensor for name, tensor in loaded.items() if name.startswith(prefix)}
+        if not group:
+            raise ValueError(
+                f"training.init_checkpoint_include prefix {prefix!r} matches no tensor"
+            )
+        mismatch = group.keys() ^ {name for name in fresh if name.startswith(prefix)}
+        if mismatch:
+            raise RuntimeError(
+                f"checkpoint and model disagree under {prefix!r}: {sorted(mismatch)}"
+            )
+        state.update(group)
+        parameters = sum(tensor.numel() for tensor in group.values())
+        coverage.append(f"{prefix}: {len(group)} tensors, {parameters:,} parameters")
+    model.load_state_dict(state, strict=True)
+    log.info(f"Warm start from {path} copies {'; '.join(coverage)}; every other tensor is fresh")
+
+
 @contextmanager
 def _completed_fit_survives_teardown(trainer: Trainer) -> Iterator[None]:
     """Keep a fit that reached its stopping condition from being failed by teardown.
@@ -113,6 +166,7 @@ def train(cfg: DictConfig) -> tuple[dict[str, Any], dict[str, Any]]:
 
     log.info(f"Instantiating model <{cfg.model._target_}>")
     model: LightningModule = hydra.utils.instantiate(cfg.model)
+    _warm_start(model, cfg)
 
     callbacks: list[Callback] = instantiate_callbacks(cfg.get("callbacks"))
     probe = _val_audio_probe(cfg)

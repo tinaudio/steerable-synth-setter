@@ -16,7 +16,7 @@ import numbers
 import os
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 import torch
@@ -33,7 +33,24 @@ from synth_setter.metrics import (
     midi_pitch_residuals,
 )
 from synth_setter.networks import JointSketchDiT, SketchControlTokens
-from synth_setter.sketch import SKETCH_CTRL_FIELD, SketchControls, resolve_sketch_controls
+from synth_setter.pitch_metrics import (
+    PITCH_TOLERANCE_CENTS,
+    raw_pitch_and_chroma_accuracy,
+    strongest_pitch_bins,
+)
+from synth_setter.sketch import (
+    SKETCH_CTRL_FIELD,
+    SKETCH_PITCH_BINS_PER_SEMITONE,
+    SKETCH_PITCH_SLICE,
+    SketchControls,
+    resolve_sketch_controls,
+)
+from synth_setter.sketch_loss import (
+    SketchLossTerms,
+    grouped_transport_sketch_loss,
+    pitch_transport_semitones,
+    validate_pitch_windows,
+)
 from synth_setter.synths import UNRECORDED_PARAM_SPEC, resolve_param_spec
 from synth_setter.utils import install_dynamo_typecheck_bypass, local_file
 
@@ -129,12 +146,15 @@ class TrainStepOutputs:
        One-step endpoint MSE for each encoded parameter column.
     .. attribute :: penalty
        Vector-field regularization penalty.
+    .. attribute :: step_logs
+       Detached diagnostics to log for this step, by logger key; outside the loss.
     """
 
     loss: torch.Tensor
     per_param_flow_mse: Float[torch.Tensor, _PARAM_SHAPE]
     per_param_endpoint_mse: Float[torch.Tensor, _PARAM_SHAPE]
     penalty: torch.Tensor
+    step_logs: Mapping[str, torch.Tensor] = field(default_factory=dict)
 
 
 type _TimeField = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -720,7 +740,7 @@ class VSTFlowMatchingModule(LightningModule):
         :raises ValueError: The field is a joint-sketch one, whose objective is not this.
         """
         if isinstance(self.vector_field, JointSketchDiT):
-            raise ValueError("a joint-sketch model samples only; its objective is not here")
+            raise ValueError("a joint-sketch field trains with JointSketchFlowMatchingModule")
         params = batch["params"]
         # Noise is drawn, and optimal-transport matched to the params, by the data loader.
         noise = batch["noise"]
@@ -760,6 +780,8 @@ class VSTFlowMatchingModule(LightningModule):
         self._accumulate_param_mse(outputs, batch["params"].shape[0])
 
         self.log("train/penalty", outputs.penalty, on_step=True, on_epoch=True, prog_bar=True)
+        if outputs.step_logs:
+            self.log_dict(dict(outputs.step_logs), on_step=True, on_epoch=False)
         return outputs.loss + outputs.penalty
 
     @jaxtyped(typechecker=beartype)
@@ -1129,3 +1151,352 @@ class VSTFlowMatchingModule(LightningModule):
                 "frequency": 1,
             },
         }
+
+
+SKETCH_TIME_REGIONS: Final = ("clean", "noised", "dropped")
+# Times parameters and sketch are both noised to when validation scores the sketch head.
+VALIDATION_SKETCH_TIMES: Final = (0.25, 0.5, 0.75)
+# Sketch-time bands the training pitch transport is logged over, by key suffix, as
+# ``(low, high)`` with ``low <= t < high``. Clean rows (``t = 1``) score exactly 0 and are
+# in none. Dropped rows (``t = 0``) get their own band; the two halves of the noised range
+# are centred on the first and last validation time and each draws about a fifth of a batch.
+_TRAIN_SKETCH_TIME_BANDS: Final[Mapping[str, tuple[float, float]]] = {
+    "t_below_100": (0.0, 1.0),
+    "t_00": (0.0, 1e-4),
+    "t_00_50": (1e-4, 0.5),
+    "t_50_100": (0.5, 1.0),
+}
+_VALIDATION_SKETCH_SEED: Final = 20261210
+
+
+@jaxtyped(typechecker=beartype)
+def sample_sketch_time(
+    n: int, weights: Mapping[str, float], *, device: torch.device
+) -> Float[torch.Tensor, _BATCH_TIME_SHAPE]:
+    """Draw sketch flow times from a clean / uniformly noised / dropped mixture.
+
+    :param n: Rows to draw.
+    :param weights: Non-negative weights over :data:`SKETCH_TIME_REGIONS`.
+    :param device: Device the times are drawn on, from its global generator.
+    :returns: ``(n, 1)`` times: exactly 1 for clean, 0 for dropped, inside (0, 1) for noised.
+    :raises ValueError: A weight is negative or unknown, or every weight is zero.
+    """
+    unknown = set(weights) - set(SKETCH_TIME_REGIONS)
+    if unknown:
+        raise ValueError(f"sketch_time_weights has unknown regions {sorted(unknown)}")
+    if any(weight < 0 for weight in weights.values()):
+        raise ValueError(f"sketch_time_weights must be non-negative, got {dict(weights)}")
+    regions = [region for region in SKETCH_TIME_REGIONS if weights.get(region, 0.0) > 0]
+    if not regions:
+        raise ValueError("sketch_time_weights must give positive weight to one region")
+    probabilities = torch.tensor([weights[region] for region in regions], device=device)
+    choice = torch.multinomial(probabilities, n, replacement=True)
+    # The open interval keeps noised rows off both edges, which have their own regions.
+    times = torch.rand(n, 1, device=device).clamp(1e-4, 1 - 1e-4)
+    for index, region in enumerate(regions):
+        if region != "noised":
+            value = 1.0 if region == "clean" else 0.0
+            times = torch.where((choice == index).unsqueeze(1), value, times)
+    return times
+
+
+class JointSketchFlowMatchingModule(VSTFlowMatchingModule):
+    """Flow matching with the sketch controls a second flow state, not an observed condition.
+
+    Training noises the sketch on its own time axis and regresses its velocity from the
+    control-token states alongside the parameter velocity; the sketch term is the grouped
+    transport loss of the one-step clean-sketch estimate. Sketch dropout is replaced by
+    noising, so ``sketch_dropout_rate`` must be zero.
+    """
+
+    @jaxtyped(typechecker=beartype)
+    def __init__(
+        self,
+        encoder: torch.nn.Module,
+        vector_field: JointSketchDiT,
+        optimizer: Callable[..., torch.optim.Optimizer],
+        scheduler: Callable[..., object],
+        *,
+        num_params: int,
+        sketch_time_weights: Mapping[str, float],
+        sketch_loss_weight: float,
+        param_loss_weight: float,
+        sketch_pitch_windows: Mapping[int, float],
+        sketch_pitch_time_weight: float,
+        **base_kwargs: Any,
+    ) -> None:
+        """Validate the sketch objective and build the conditional base.
+
+        :param encoder: Mel encoder producing the content conditioning.
+        :param vector_field: Joint-sketch field with the sketch head and time embedding.
+        :param optimizer: Optimizer factory (Hydra ``_partial_: true``).
+        :param scheduler: Scheduler factory (Hydra ``_partial_: true``).
+        :param num_params: Parameter-vector width.
+        :param sketch_time_weights: Mixture over :data:`SKETCH_TIME_REGIONS` the training
+            sketch time is drawn from.
+        :param sketch_loss_weight: Weight on the sketch term.
+        :param param_loss_weight: Weight on the parameter velocity term; positive.
+        :param sketch_pitch_windows: Pitch pooling window in frames mapped to its weight.
+        :param sketch_pitch_time_weight: Weight on the pitch mass's time transport.
+        :param **base_kwargs: Remaining :class:`VSTFlowMatchingModule` options; must carry
+            ``sketch_controls``.
+        :raises ValueError: A weight is out of range, ``sketch_controls`` is missing, sketch
+            dropout is requested, or the sketch head's width differs from the sketch layout.
+        """
+        sample_sketch_time(1, sketch_time_weights, device=torch.device("cpu"))
+        if not math.isfinite(param_loss_weight) or param_loss_weight <= 0:
+            raise ValueError(f"param_loss_weight must be positive, got {param_loss_weight}")
+        if not math.isfinite(sketch_loss_weight) or sketch_loss_weight < 0:
+            raise ValueError(f"sketch_loss_weight must be non-negative, got {sketch_loss_weight}")
+        if sketch_pitch_time_weight < 0:
+            raise ValueError(
+                f"sketch_pitch_time_weight must be non-negative, got {sketch_pitch_time_weight}"
+            )
+        if base_kwargs.get("sketch_controls") is None:
+            raise ValueError("the joint sketch objective needs sketch_controls")
+        if base_kwargs.get("sketch_dropout_rate") != 0:
+            raise ValueError("sketch dropout is replaced by sketch noising; set it to 0")
+        super().__init__(
+            encoder, vector_field, optimizer, scheduler, **base_kwargs, num_params=num_params
+        )  # pyright: ignore[reportArgumentType]
+        assert self.sketch_tokens is not None and self._sketch_controls is not None
+        validate_pitch_windows(dict(sketch_pitch_windows), self._sketch_controls.num_frames)
+        layout = self.sketch_tokens.layout
+        if vector_field.sketch_head.out_features != layout.num_controls:
+            raise ValueError(
+                f"vector_field.sketch_channels={vector_field.sketch_head.out_features} does not "
+                f"match the {layout.profile} sketch layout's {layout.num_controls} channels"
+            )
+        self._sketch_time_weights = dict(sketch_time_weights)
+        self._sketch_loss_weight = sketch_loss_weight
+        self._param_loss_weight = param_loss_weight
+        self._sketch_pitch_windows = dict(sketch_pitch_windows)
+        self._sketch_pitch_time_weight = sketch_pitch_time_weight
+
+    @jaxtyped(typechecker=beartype)
+    def _train_step(self, batch: dict[str, Shaped[torch.Tensor, "batch ..."]]) -> TrainStepOutputs:
+        """Regress the parameter velocity and the sketch velocity from one pass.
+
+        :param batch: Model batch with ``params``, ``noise``, ``mel`` and ``sketch_ctrl``.
+        :returns: Weighted loss, its per-parameter breakdowns, and the penalty.
+        """
+        x1 = batch["params"]
+        # Noise is drawn, and optimal-transport matched to the params, by the data loader.
+        x0 = batch["noise"]
+        s1 = batch[SKETCH_CTRL_FIELD]
+        # The clean-sketch control tokens built here are replaced by the noised ones below.
+        z, _ = self._prepare_conditioning(batch)
+        assert self.sketch_tokens is not None
+
+        with torch.no_grad():
+            t = self._sample_time(x1.shape[0], x1.device)
+            x_t = self._probability_path(x0, x1, t)
+            target = x1 - x0
+            t_sketch = sample_sketch_time(s1.shape[0], self._sketch_time_weights, device=s1.device)
+            sketch_time = t_sketch.view(-1, 1, 1)
+            s_t = self._probability_path(torch.randn_like(s1), s1, sketch_time)
+
+        control_tokens = self._sketch_tokens_at(s_t, t_sketch)
+        prediction, sketch_velocity = self.vector_field.forward_joint(x_t, t, z, control_tokens)
+
+        squared_flow_error = (prediction - target).square()
+        per_param_flow_mse = squared_flow_error.mean(dim=0)
+        endpoint_estimate = self._one_step_estimate(x_t, t, prediction)
+        per_param_endpoint_mse = (endpoint_estimate - x1).square().mean(dim=0)
+        param_loss = squared_flow_error.mean(dim=-1, keepdim=True).mean()
+        # The head predicts velocity; transport scores the clean-sketch estimate it implies.
+        sketch_estimate = s_t + (1 - sketch_time) * sketch_velocity
+        sketch_terms = self._sketch_terms(sketch_estimate, s1)
+        loss = self._param_loss_weight * param_loss + self._sketch_loss_weight * sketch_terms.total
+        step_logs: dict[str, torch.Tensor] = {}
+        if self.training and self._is_trainer_logging_step():
+            step_logs = self._banded_pitch_transport(sketch_estimate.detach(), s1, t_sketch)
+            self.log_dict(
+                {
+                    "train/param_flow_loss": param_loss,
+                    "train/sketch_flow_loss": sketch_terms.total,
+                    "train/sketch_loudness_loss": sketch_terms.loudness,
+                    "train/sketch_centroid_loss": sketch_terms.centroid,
+                    "train/sketch_pitch_loss": sketch_terms.pitch,
+                    **{
+                        f"train/sketch_pitch_loss_w{window}": value
+                        for window, value in sketch_terms.pitch_scales.items()
+                    },
+                    **{
+                        f"train/sketch_{name}_loss": value
+                        for name, value in sketch_terms.groups.items()
+                    },
+                },
+                on_step=True,
+                on_epoch=False,
+            )
+        return TrainStepOutputs(
+            loss=loss,
+            per_param_flow_mse=per_param_flow_mse,
+            per_param_endpoint_mse=per_param_endpoint_mse,
+            penalty=self.vector_field.penalty(),
+            step_logs=step_logs,
+        )
+
+    @jaxtyped(typechecker=beartype)
+    def _sketch_tokens_at(
+        self,
+        sketch_state: Float[torch.Tensor, "batch channels frames"],
+        t_sketch: Float[torch.Tensor, _BATCH_TIME_SHAPE],
+    ) -> Float[torch.Tensor, "batch tokens d_model"]:
+        """Tokenize a sketch state, every group kept, and stamp its flow time.
+
+        :param sketch_state: Sketch controls at time ``t_sketch``.
+        :param t_sketch: Sketch flow time per row.
+        :returns: Control tokens carrying the sketch time embedding.
+        """
+        assert self.sketch_tokens is not None
+        every_group = torch.ones(
+            sketch_state.shape[0],
+            len(self.sketch_tokens.layout.group_names),
+            dtype=torch.bool,
+            device=sketch_state.device,
+        )
+        return self.sketch_tokens(sketch_state, every_group) + self.vector_field.sketch_time_embed(
+            t_sketch
+        )
+
+    @jaxtyped(typechecker=beartype)
+    def _sketch_terms(
+        self,
+        estimate: Float[torch.Tensor, "batch channels frames"],
+        target: Float[torch.Tensor, "batch channels frames"],
+    ) -> SketchLossTerms:
+        """Score a clean-sketch estimate with the configured grouped transport loss.
+
+        :param estimate: One-step clean-sketch estimate.
+        :param target: Clean sketch.
+        :returns: The group terms and their mean.
+        """
+        assert self.sketch_tokens is not None
+        return grouped_transport_sketch_loss(
+            estimate,
+            target,
+            pitch_windows=self._sketch_pitch_windows,
+            bins_per_semitone=SKETCH_PITCH_BINS_PER_SEMITONE,
+            pitch_time_weight=self._sketch_pitch_time_weight,
+            layout=self.sketch_tokens.layout,
+        )
+
+    @torch.no_grad()
+    @jaxtyped(typechecker=beartype)
+    def _banded_pitch_transport(
+        self,
+        estimate: Float[torch.Tensor, "batch channels frames"],
+        target: Float[torch.Tensor, "batch channels frames"],
+        t_sketch: Float[torch.Tensor, _BATCH_TIME_SHAPE],
+    ) -> dict[str, Float[torch.Tensor, ""]]:
+        """Score the pitch transport, in semitones, over the rows of each sketch-time band.
+
+        :param estimate: Detached one-step clean-sketch estimate.
+        :param target: Clean sketch.
+        :param t_sketch: Sketch flow time per row.
+        :returns: ``train/sketch_pitch_transport_semitones/<band>`` for every band of
+            :data:`_TRAIN_SKETCH_TIME_BANDS` holding a row with pitch.
+        """
+        times = t_sketch.view(-1)
+        has_pitch = target[:, SKETCH_PITCH_SLICE].flatten(1).amax(dim=1) > 0
+        logs = {}
+        for band, (low, high) in _TRAIN_SKETCH_TIME_BANDS.items():
+            rows = (times >= low) & (times < high) & has_pitch
+            if bool(rows.any()):
+                logs[f"train/sketch_pitch_transport_semitones/{band}"] = pitch_transport_semitones(
+                    estimate[rows],
+                    target[rows],
+                    pitch_windows=self._sketch_pitch_windows,
+                    bins_per_semitone=SKETCH_PITCH_BINS_PER_SEMITONE,
+                )
+        return logs
+
+    @torch.no_grad()
+    @jaxtyped(typechecker=beartype)
+    def _validation_sketch_terms(
+        self, batch: Mapping[str, Shaped[torch.Tensor, "batch ..."] | None], batch_idx: int
+    ) -> tuple[dict[str, Float[torch.Tensor, ""]], dict[str, Float[torch.Tensor, ""]], int]:
+        """Score the sketch head on a held-out batch at each of the fixed sketch times.
+
+        Parameters and sketch are noised to the same time, the mel is given, nothing is
+        dropped, and both noises come from a generator seeded by the batch position, so the
+        global generator training draws from is not advanced.
+
+        :param batch: Held-out batch with ``params``, ``mel`` and ``sketch_ctrl``.
+        :param batch_idx: Loader position; seeds the noise.
+        :returns: Per-time terms keyed ``<term>/t_<percent>``: the sketch loss terms and the
+            pitch transport in semitones, to weight by rows; the Raw Pitch Accuracy of the
+            clean-sketch estimate, to weight by target-voiced frames; and that frame count.
+        """
+        assert self._sketch_controls is not None
+        x1 = batch["params"]
+        s1 = batch[SKETCH_CTRL_FIELD]
+        assert x1 is not None and s1 is not None
+        generator = torch.Generator(device="cpu").manual_seed(_VALIDATION_SKETCH_SEED + batch_idx)
+        x0 = torch.randn(x1.shape, generator=generator).to(x1)
+        s0 = torch.randn(s1.shape, generator=generator).to(s1)
+        z = self.encoder(self._mel_from_batch(batch))
+        threshold = self._sketch_controls.pitch_zero_threshold
+        target_bins, target_voiced = strongest_pitch_bins(s1[:, SKETCH_PITCH_SLICE], threshold)
+        per_row: dict[str, Float[torch.Tensor, ""]] = {}
+        per_voiced_frame: dict[str, Float[torch.Tensor, ""]] = {}
+        for time in VALIDATION_SKETCH_TIMES:
+            t = s1.new_full((s1.shape[0], 1), time)
+            s_t = self._probability_path(s0, s1, t.view(-1, 1, 1))
+            x_t = self._probability_path(x0, x1, t)
+            _, sketch_velocity = self.vector_field.forward_joint(
+                x_t, t, z, self._sketch_tokens_at(s_t, t)
+            )
+            estimate = s_t + (1 - time) * sketch_velocity
+            terms = self._sketch_terms(estimate, s1)
+            at = f"t_{round(100 * time):02d}"
+            per_row |= {
+                f"sketch_flow_loss/{at}": terms.total,
+                f"sketch_loudness_loss/{at}": terms.loudness,
+                f"sketch_centroid_loss/{at}": terms.centroid,
+                f"sketch_pitch_loss/{at}": terms.pitch,
+                **{f"sketch_{name}_loss/{at}": value for name, value in terms.groups.items()},
+                f"sketch_pitch_transport_semitones/{at}": pitch_transport_semitones(
+                    estimate,
+                    s1,
+                    pitch_windows=self._sketch_pitch_windows,
+                    bins_per_semitone=SKETCH_PITCH_BINS_PER_SEMITONE,
+                ),
+            }
+            estimate_bins, _ = strongest_pitch_bins(estimate[:, SKETCH_PITCH_SLICE], threshold)
+            per_voiced_frame[f"sketch_pitch_rpa_{PITCH_TOLERANCE_CENTS}c/{at}"] = (
+                raw_pitch_and_chroma_accuracy(target_bins, target_voiced, estimate_bins)[0]
+            )
+        return per_row, per_voiced_frame, int(target_voiced.sum())
+
+    @jaxtyped(typechecker=beartype)
+    def validation_step(
+        self, batch: dict[str, Shaped[torch.Tensor, "batch ..."] | None], batch_idx: int
+    ) -> dict[str, Shaped[torch.Tensor, ...]]:
+        """Score held-out parameters, then the sketch head at the fixed sketch times.
+
+        :param batch: Held-out batch.
+        :param batch_idx: Loader position.
+        :returns: The parameter metrics of the base step.
+        """
+        outputs = super().validation_step(batch, batch_idx)  # pyright: ignore[reportArgumentType]
+        per_row, per_voiced_frame, voiced_frames = self._validation_sketch_terms(batch, batch_idx)
+        self.log_dict(
+            {f"val/{name}": value for name, value in per_row.items()},
+            on_step=False,
+            on_epoch=True,
+            batch_size=outputs["preds"].shape[0],
+            sync_dist=True,
+        )
+        if voiced_frames > 0:
+            # Weighting each batch by its voiced frames makes the epoch value the pooled one.
+            self.log_dict(
+                {f"val/{name}": value for name, value in per_voiced_frame.items()},
+                on_step=False,
+                on_epoch=True,
+                batch_size=voiced_frames,
+                sync_dist=True,
+            )
+        return outputs

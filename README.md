@@ -92,6 +92,43 @@ prediction audio of the first `training.val_audio_probe_logged_audio_rows` rows.
 rendered once per run, under `val_audio_probe/reference/`.
 `training.val_audio_probe_blocking=true` holds each validation until its own probe is logged.
 
+## Pitch measures
+
+The probe scores how well each render follows the sketch it was conditioned on and logs it
+as `val_audio/sketch_*`. The render's sketch is extracted and pooled to the stored 32 frames
+as a dataset's is: tracks averaged, pitch activations by their maximum over time. Pitch is
+scored with [`mir_eval.melody`](https://github.com/mir-evaluation/mir_eval), the library
+CREPE's and PESTO's evaluations report from, with their conventions: a frame's pitch is the
+strongest of its 384 bins (three per semitone) in cents, a sketch frame is unvoiced when that
+activation is under `pitch_zero_threshold`, the render offers a pitch on every frame, and the
+frames of all rows are pooled before a ratio is taken.
+
+| measure | definition |
+| --- | --- |
+| `sketch_pitch_rpa_50c` | Raw Pitch Accuracy: the share of the sketch's voiced frames on which the render's pitch is strictly within 50 cents. Whether the render calls the frame voiced is ignored. |
+| `sketch_pitch_rca_50c` | Raw Chroma Accuracy: the same after removing whole octaves from the difference, so an octave error counts as correct. |
+| `sketch_pitch_voicing_recall` | The share of the sketch's voiced frames the render also voices (strongest activation at or over the threshold). |
+| `sketch_pitch_voicing_false_alarm` | The share of the sketch's unvoiced frames the render voices. |
+| `sketch_pitch_overall_accuracy_50c` | The share of all frames that are right: voiced in both with the pitch within 50 cents, or unvoiced in both. |
+| `sketch_pitch_transport_semitones` | Wasserstein-1 distance along the pitch axis between the render's and the sketch's activations, summed inside tiles of 4 and of 16 frames and averaged over the tiles and the two sizes. In semitones; it is the training loss's pitch term times the 128-semitone range. |
+
+A measure whose denominator is empty (no voiced sketch frame, or no unvoiced one) is left out.
+
+`experiment=joint_mel` trains the sketch as a second flow state, and logs its pitch term in
+the same units:
+
+- `train/sketch_pitch_transport_semitones/<band>`: the transport of the one-step clean-sketch
+  estimate over the rows whose sketch time is in the band. `t_below_100` is every row with a
+  noised sketch; `t_00` the rows given pure noise, `t_00_50` and `t_50_100` the two halves in
+  between. Rows with a clean sketch score exactly 0 and are in no band.
+- `val/sketch_*_loss/t_25`, `t_50`, `t_75`: each sketch loss term with parameters and sketch
+  both noised to that time, the mel given, nothing dropped and seeded noise.
+- `val/sketch_pitch_transport_semitones/t_*` and `val/sketch_pitch_rpa_50c/t_*`: the transport
+  and the Raw Pitch Accuracy of the clean-sketch estimate against the true sketch at that time.
+
+`scripts/pitch_metrics_check.py` compares these with `mir_eval` and with the measures they
+replaced, on a checkpoint and rendered predictions.
+
 ## Checkpoints
 
 `ckpt_path` takes a local path or a Hugging Face URI, `hf://<repo_id>[@<revision>]/<file>`, in

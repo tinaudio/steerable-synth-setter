@@ -1,0 +1,15 @@
+# @package _global_
+
+# The full repository's `_warm_300k_interfaces`: its 300k conditional checkpoint seeds the AST,
+# the CFG-dropout token, the conditioning FFN and the parameter projection (114 tensors, 14.7M
+# of 40.1M parameters). Pass a local copy of the `model.ckpt` of run
+# flow_sketch_prelim-20261106T155616402Z, whose SHA-256 is below, as training.init_checkpoint.
+
+training:
+  init_checkpoint: ???
+  init_checkpoint_sha256: 81189ad1cb788dcfeb54094db6f53fe4d4362229d12058244acc6c4a2553a554
+  init_checkpoint_include:
+    - encoder.
+    - vector_field.cfg_dropout_token
+    - vector_field.conditioning_ffn.
+    - vector_field.projection.

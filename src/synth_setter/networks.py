@@ -466,10 +466,10 @@ class ApproxEquivTransformer(nn.Module):
 
 
 class JointSketchDiT(ApproxEquivTransformer):
-    """Vector field of a joint-sketch checkpoint: the sketch has a flow time of its own.
+    """Vector field of a joint-sketch model: the sketch has a flow time of its own.
 
-    Sampling adds :meth:`sketch_time_embed` to every control token. ``sketch_head``, the
-    sketch velocity the full repository trains, is loaded and not evaluated here.
+    Sampling adds :meth:`sketch_time_embed` to every control token; training also reads
+    ``sketch_head``, the sketch velocity, off the control-token states (:meth:`forward_joint`).
     """
 
     @jaxtyped(typechecker=beartype)
@@ -488,6 +488,11 @@ class JointSketchDiT(ApproxEquivTransformer):
             nn.Linear(self.d_model, self.d_model),
         )
         self.sketch_head = nn.Linear(self.d_model, sketch_channels)
+        # Zero, so a clean sketch at time one reads as the conditional model's control tokens.
+        last = self.sketch_time_ffn[-1]
+        assert isinstance(last, nn.Linear)
+        nn.init.zeros_(last.weight)
+        nn.init.zeros_(last.bias)
 
     @jaxtyped(typechecker=beartype)
     def sketch_time_embed(
@@ -499,6 +504,42 @@ class JointSketchDiT(ApproxEquivTransformer):
         :returns: One embedding per row, added to every control token.
         """
         return self.sketch_time_ffn(self.sketch_time_encoding(sketch_time)).unsqueeze(1)
+
+    @jaxtyped(typechecker=beartype)
+    def forward_joint(
+        self,
+        x: Float[Tensor, "batch params"],
+        t: Float[Tensor, "batch 1"],
+        conditioning: Float[Tensor, "batch ..."] | None,
+        control_tokens: Float[Tensor, "batch tokens d_model"],
+    ) -> tuple[Float[Tensor, "batch params"], Float[Tensor, "batch channels tokens"]]:
+        """Predict the parameter velocity and the sketch velocity from one pass.
+
+        The pass is :meth:`ApproxEquivTransformer.forward`'s; ``forward`` itself is left as
+        is so the conditional models' compiled graph does not change.
+
+        :param x: Parameter state.
+        :param t: Parameter flow time.
+        :param conditioning: Content conditioning, or ``None`` for the CFG token.
+        :param control_tokens: Sketch tokens, already carrying their flow-time embedding.
+        :returns: The parameter velocity as :meth:`forward` returns it, and the sketch
+            velocity shaped ``(batch, channels, tokens)``.
+        """
+        if conditioning is None:
+            conditioning = self.cfg_dropout_token.expand(x.shape[0], -1)
+        tokens = self.projection.param_to_token(x)
+        num_param_tokens = tokens.shape[1]
+        time = self.time_encoding(t)
+        layerwise_conditioning = conditioning.ndim == 3
+        if layerwise_conditioning:
+            time = time.unsqueeze(1).repeat(1, conditioning.shape[1], 1)
+        z = self.conditioning_ffn(torch.cat((conditioning, time), dim=-1))
+        tokens = torch.cat((tokens, control_tokens), dim=1)
+        for i, layer in enumerate(self.layers):
+            tokens = layer(tokens, z[:, i, :] if layerwise_conditioning else z)
+        params = self.projection.token_to_param(tokens[:, :num_param_tokens])
+        sketch = self.sketch_head(tokens[:, num_param_tokens:]).transpose(1, 2)
+        return params, sketch
 
 
 def make_sin_pos_enc(max_len: int, d_enc: int) -> torch.Tensor:

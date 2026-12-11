@@ -96,7 +96,7 @@ def test_joint_sketch_checkpoint_refuses_the_conditional_training_step() -> None
         _DATA / "native_joint_mel.ckpt", map_location="cpu", weights_only=False
     )
 
-    with pytest.raises(ValueError, match="samples only"):
+    with pytest.raises(ValueError, match="JointSketchFlowMatchingModule"):
         model.training_step({}, 0)
 
 

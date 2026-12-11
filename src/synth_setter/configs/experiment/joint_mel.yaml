@@ -1,0 +1,30 @@
+# @package _global_
+
+# Joint sketch model: the sketch plus the pooled-mel group is a second flow state the model
+# noises on its own time axis and regresses, scored by the grouped transport loss.
+
+defaults:
+  - sketch_mel
+
+run_name: abl2m_joint_mel
+
+model:
+  _target_: synth_setter.model.JointSketchFlowMatchingModule
+  vector_field:
+    _target_: synth_setter.networks.JointSketchDiT
+    sketch_channels: 514
+  # Replaced by sketch noising.
+  sketch_dropout_rate: 0.0
+  # Mostly clean so the inversion-time setting dominates, with fully noised rows for the
+  # unconditional branch guidance contrasts against.
+  sketch_time_weights:
+    clean: 0.5
+    noised: 0.4
+    dropped: 0.1
+  sketch_loss_weight: 1.0
+  param_loss_weight: 1.0
+  # Pitch pooling window in frames: weight. Short for glides, long for note content.
+  sketch_pitch_windows:
+    4: 0.5
+    16: 0.5
+  sketch_pitch_time_weight: 0.0
