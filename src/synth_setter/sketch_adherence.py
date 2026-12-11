@@ -25,6 +25,7 @@ import torchaudio
 from beartype import beartype
 from jaxtyping import Bool, Float, jaxtyped
 
+from synth_setter.pitch_metrics import PITCH_TOLERANCE_CENTS, melody_scores, strongest_pitch_bins
 from synth_setter.sketch import (
     NUM_SKETCH_CONTROLS,
     SKETCH_CENTROID_ROW,
@@ -32,7 +33,7 @@ from synth_setter.sketch import (
     SKETCH_PITCH_BINS,
     SKETCH_PITCH_BINS_PER_SEMITONE,
     SKETCH_PITCH_SLICE,
-    pool_sketch_controls,
+    pool_stored_sketch,
 )
 
 PREDICTIONS_DIRNAME = "predictions"
@@ -70,8 +71,14 @@ _LOUDNESS_MAX_DB = 80.0
 # Cells more than this below the clip's peak are raised to that floor.
 _LOUDNESS_PEAK_RANGE_DB = 80.0
 
-# On pitch means within a semitone: re-rendering alone jitters the argmax by a bin.
-_PITCH_TOLERANCE_SEMITONES = 1.0
+# ``mir_eval.melody`` measure to the name it is reported under.
+_MELODY_SCORE_NAMES: Final[Mapping[str, str]] = {
+    "raw_pitch_accuracy": f"sketch_pitch_rpa_{PITCH_TOLERANCE_CENTS}c",
+    "raw_chroma_accuracy": f"sketch_pitch_rca_{PITCH_TOLERANCE_CENTS}c",
+    "voicing_recall": "sketch_pitch_voicing_recall",
+    "voicing_false_alarm": "sketch_pitch_voicing_false_alarm",
+    "overall_accuracy": f"sketch_pitch_overall_accuracy_{PITCH_TOLERANCE_CENTS}c",
+}
 # Tile frames to weight: short tiles for glides, long ones for note content.
 DEFAULT_SKETCH_PITCH_WINDOWS: Final[Mapping[int, float]] = {4: 0.5, 16: 0.5}
 # Stored loudness maps ``[-100, 80]`` dB affinely onto ``[-1, 1]``.
@@ -321,20 +328,33 @@ def stored_grid_controls(
     *,
     sample_rate: int,
     num_frames: int,
-    pitch_zero_threshold: float,
     device: str | torch.device,
 ) -> Float[torch.Tensor, _CONTROLS_SHAPE]:
-    """Extract controls and prepare them exactly as the datamodule prepares stored sketches.
+    """Extract controls and pool them onto the stored grid as a dataset's sketches were.
+
+    Pitch is left unthresholded: scoring reads every frame's strongest bin.
 
     :param audio: Waveforms at ``sample_rate``.
     :param sample_rate: Sample rate in Hz.
     :param num_frames: Frame grid of the stored sketch.
-    :param pitch_zero_threshold: Pitch activations below this are zeroed.
     :param device: Torch device the extractor runs on.
-    :returns: Pooled, zero-binned controls on the CPU.
+    :returns: Controls on the CPU, tracks averaged and pitch max-pooled over time.
     """
     controls = extract_sketch_controls_batch(audio, sample_rate, device=device).cpu()
-    controls = pool_sketch_controls(controls, num_frames)
+    return pool_stored_sketch(controls, num_frames)
+
+
+@jaxtyped(typechecker=beartype)
+def _zero_binned(
+    controls: Float[torch.Tensor, _CONTROLS_SHAPE], pitch_zero_threshold: float
+) -> Float[torch.Tensor, _CONTROLS_SHAPE]:
+    """Zero pitch activations under the threshold, as the datamodule does to stored sketches.
+
+    :param controls: Music controls on the stored grid.
+    :param pitch_zero_threshold: Pitch activations below this are zeroed.
+    :returns: A copy with the pitch block zero-binned.
+    """
+    controls = controls.clone()
     pitch = controls[:, SKETCH_PITCH_SLICE]
     controls[:, SKETCH_PITCH_SLICE] = pitch.where(pitch >= pitch_zero_threshold, 0.0)
     return controls
@@ -480,11 +500,11 @@ def sketch_transport_terms(
 
     Loudness: transport along time of linear amplitude, as a fraction of the clip, plus
     the per-frame L1 of the stored level. Pitch: transport along the pitch axis within the
-    tiles of :data:`DEFAULT_SKETCH_PITCH_WINDOWS`, as a fraction of the pitch range, weighted.
+    tiles of :data:`DEFAULT_SKETCH_PITCH_WINDOWS`, in semitones, weighted.
 
     :param pred: Music controls ``(batch, controls, frames)`` in stored units.
     :param target: Target music controls, same shape.
-    :returns: The loudness term and the pitch term.
+    :returns: The loudness term and the pitch transport in semitones.
     :raises ValueError: The inputs are not music controls, or a pitch window exceeds the
         frame count.
     """
@@ -506,19 +526,15 @@ def sketch_transport_terms(
     )
     pred_pitch = pred[:, SKETCH_PITCH_SLICE].clamp_min(0.0)
     target_pitch = target[:, SKETCH_PITCH_SLICE]
-    pitch_range_semitones = SKETCH_PITCH_BINS / SKETCH_PITCH_BINS_PER_SEMITONE
     total_weight = sum(DEFAULT_SKETCH_PITCH_WINDOWS.values())
     pitch = torch.stack(
         [
             (weight / total_weight)
-            * (
-                pitch_axis_w1(
-                    pred_pitch,
-                    target_pitch,
-                    bins_per_semitone=SKETCH_PITCH_BINS_PER_SEMITONE,
-                    window=window,
-                )
-                / pitch_range_semitones
+            * pitch_axis_w1(
+                pred_pitch,
+                target_pitch,
+                bins_per_semitone=SKETCH_PITCH_BINS_PER_SEMITONE,
+                window=window,
             )
             for window, weight in DEFAULT_SKETCH_PITCH_WINDOWS.items()
         ]
@@ -535,20 +551,21 @@ def sketch_adherence_metrics(
 ) -> dict[str, float]:
     """Compare predicted-render sketch controls with the music rows of the target sketch.
 
-    A frame is voiced when its strongest pitch activation reaches ``pitch_zero_threshold``;
-    its pitch is the argmax bin. Pitch error and accuracy pool the jointly voiced frames of
-    every row.
+    Pitch is scored with ``mir_eval.melody`` on the frames of every row pooled. A frame's
+    pitch is its strongest activation bin; a target frame is voiced when that activation
+    reaches ``pitch_zero_threshold``. The render supplies a pitch on every frame, and its
+    own voicing enters only the voicing measures and the overall accuracy.
 
-    :param pred: Music controls extracted from the re-rendered predictions.
+    :param pred: Music controls extracted from the re-rendered predictions, pooled like the
+        target and with pitch unthresholded.
     :param target: Controls the model was conditioned on, on the same grid; rows past the
         music block are not scored.
     :param pitch_zero_threshold: Activation deciding whether a frame is voiced.
     :returns: ``sketch_loudness_l1`` and ``sketch_centroid_l1`` (stored units),
-        ``sketch_loudness_loss``, and the pitch measures that are defined:
-        ``sketch_pitch_error_semitones`` (median absolute) and ``sketch_pitch_accuracy``
-        (share within one semitone) over jointly voiced frames,
-        ``sketch_pitch_voicing_recall`` and ``sketch_pitch_loss`` when the target is voiced
-        anywhere, and ``sketch_pitch_voicing_precision`` when the render is.
+        ``sketch_loudness_loss``, ``sketch_pitch_overall_accuracy_50c``, and the pitch
+        measures that are defined: ``sketch_pitch_rpa_50c``, ``sketch_pitch_rca_50c``,
+        ``sketch_pitch_voicing_recall`` and ``sketch_pitch_transport_semitones`` when a
+        target frame is voiced, ``sketch_pitch_voicing_false_alarm`` when one is unvoiced.
     :raises ValueError: ``target`` has fewer controls than the music rows ``pred`` carries.
     """
     if target.shape[1] < pred.shape[1]:
@@ -557,7 +574,10 @@ def sketch_adherence_metrics(
             "controls scored"
         )
     target = target[:, :NUM_SKETCH_CONTROLS]
-    loudness_loss, pitch_loss = sketch_transport_terms(pred, target)
+    # Transport compares the render's sketch as a dataset would have stored and read it.
+    loudness_loss, pitch_transport = sketch_transport_terms(
+        _zero_binned(pred, pitch_zero_threshold), target
+    )
     metrics = {
         "sketch_loudness_l1": float(
             (pred[:, SKETCH_LOUDNESS_ROW] - target[:, SKETCH_LOUDNESS_ROW]).abs().mean()
@@ -567,49 +587,19 @@ def sketch_adherence_metrics(
         ),
         "sketch_loudness_loss": float(loudness_loss),
     }
-    metrics.update(
-        _pitch_metrics(
-            pred[:, SKETCH_PITCH_SLICE],
-            target[:, SKETCH_PITCH_SLICE],
-            pitch_zero_threshold=pitch_zero_threshold,
-        )
+    target_bins, target_voiced = strongest_pitch_bins(
+        target[:, SKETCH_PITCH_SLICE], pitch_zero_threshold
     )
-    # The pitch transport is defined when recall is: the target is voiced somewhere.
-    if "sketch_pitch_voicing_recall" in metrics:
-        metrics["sketch_pitch_loss"] = float(pitch_loss)
-    return metrics
-
-
-@jaxtyped(typechecker=beartype)
-def _pitch_metrics(
-    pred: Float[torch.Tensor, "batch bins frames"],
-    target: Float[torch.Tensor, "batch bins frames"],
-    *,
-    pitch_zero_threshold: float,
-) -> dict[str, float]:
-    """Score pitch and voicing agreement frame by frame, pooled across rows.
-
-    :param pred: Pitch activations extracted from the renders.
-    :param target: Pitch activations of the given sketch.
-    :param pitch_zero_threshold: Activation deciding whether a frame is voiced.
-    :returns: The measures of :func:`sketch_adherence_metrics` that are defined for this pair.
-    """
-    pred_voiced = pred.amax(dim=1) >= pitch_zero_threshold
-    target_voiced = target.amax(dim=1) >= pitch_zero_threshold
-    jointly_voiced = pred_voiced & target_voiced
-    metrics = {}
+    scores = melody_scores(
+        target_bins,
+        target_voiced,
+        *strongest_pitch_bins(pred[:, SKETCH_PITCH_SLICE], pitch_zero_threshold),
+    )
+    for score, name in _MELODY_SCORE_NAMES.items():
+        if score in scores:
+            metrics[name] = scores[score]
     if bool(target_voiced.any()):
-        metrics["sketch_pitch_voicing_recall"] = float(jointly_voiced.sum() / target_voiced.sum())
-    if bool(pred_voiced.any()):
-        metrics["sketch_pitch_voicing_precision"] = float(jointly_voiced.sum() / pred_voiced.sum())
-    if bool(jointly_voiced.any()):
-        bin_gap = pred.argmax(dim=1) - target.argmax(dim=1)
-        error = bin_gap[jointly_voiced].abs().float() / SKETCH_PITCH_BINS_PER_SEMITONE
-        # torch.median takes the lower middle value; quantile interpolates an even count.
-        metrics["sketch_pitch_error_semitones"] = float(error.quantile(0.5))
-        metrics["sketch_pitch_accuracy"] = float(
-            (error <= _PITCH_TOLERANCE_SEMITONES).float().mean()
-        )
+        metrics["sketch_pitch_transport_semitones"] = float(pitch_transport)
     return metrics
 
 
@@ -635,17 +625,15 @@ def extract_probe_sketch_controls(
     *,
     sample_rate: int,
     num_frames: int,
-    pitch_zero_threshold: float,
     device: str = "cpu",
 ) -> Float[torch.Tensor, _CONTROLS_SHAPE]:
     """Extract sketch controls from every ``pred.wav`` under ``audio_dir``.
 
-    Pooled to ``num_frames`` and zero-binned as the datamodule prepares stored sketches.
+    Pooled to ``num_frames`` as a dataset's sketches were; pitch is left unthresholded.
 
     :param audio_dir: Probe ``audio/`` directory in ``sample_<i>`` layout.
     :param sample_rate: Sample rate the renders were written at.
     :param num_frames: Frame grid of the staged target sketch.
-    :param pitch_zero_threshold: Pitch activations below this are zeroed.
     :param device: Torch device the extractor runs on.
     :returns: Controls shaped like the staged target, one row per sample.
     :raises ValueError: A render was written at a different sample rate.
@@ -662,7 +650,6 @@ def extract_probe_sketch_controls(
         torch.stack(clips),
         sample_rate=sample_rate,
         num_frames=num_frames,
-        pitch_zero_threshold=pitch_zero_threshold,
         device=device,
     )
 
@@ -706,7 +693,6 @@ def score_probe_sketch_adherence(probe_dir: Path, *, device: str = "cpu") -> dic
         probe_dir / AUDIO_DIRNAME,
         sample_rate=int(meta["sample_rate"]),
         num_frames=targets.shape[-1],
-        pitch_zero_threshold=float(meta["pitch_zero_threshold"]),
         device=device,
     )
     return sketch_adherence_metrics(

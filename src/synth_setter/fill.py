@@ -25,7 +25,6 @@ import librosa
 import numpy as np
 import pyarrow as pa
 import torch
-import torch.nn.functional as F
 from lance.fragment import write_fragments
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt
 from threadpoolctl import threadpool_limits
@@ -38,8 +37,8 @@ from synth_setter.sketch import (
     SKETCH_LOUDNESS_ROW,
     SKETCH_PITCH_CHILD,
     SKETCH_PITCH_SLICE,
-    SKETCH_STORAGE_FRAMES,
     SKETCH_STRUCT_FIELD,
+    pool_stored_sketch,
 )
 from synth_setter.sketch_adherence import (
     extract_sketch_controls_batch,
@@ -137,19 +136,6 @@ def make_spectrogram(audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
     peak = mel.amax(dim=(1, 2, 3), keepdim=True)
     db = 10.0 * (torch.log10(mel.clamp_min(_MEL_AMIN)) - torch.log10(peak.clamp_min(_MEL_AMIN)))
     return torch.maximum(db, db.amax(dim=(1, 2, 3), keepdim=True) - _MEL_TOP_DB).float()
-
-
-def pool_stored_sketch(controls: torch.Tensor) -> torch.Tensor:
-    """Pool extracted controls onto the storage grid: tracks averaged, pitch max-pooled.
-
-    Not :func:`synth_setter.sketch.pool_sketch_controls`, which averages pitch too.
-
-    :param controls: ``(B, NUM_SKETCH_CONTROLS, frames)`` extracted controls.
-    :returns: ``(B, NUM_SKETCH_CONTROLS, SKETCH_STORAGE_FRAMES)`` stored controls.
-    """
-    tracks = F.adaptive_avg_pool1d(controls[:, : SKETCH_PITCH_SLICE.start], SKETCH_STORAGE_FRAMES)
-    pitch = F.adaptive_max_pool1d(controls[:, SKETCH_PITCH_SLICE], SKETCH_STORAGE_FRAMES)
-    return torch.cat((tracks, pitch), dim=1)
 
 
 class _SourceRows(Dataset[RawBatch]):

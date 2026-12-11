@@ -43,6 +43,8 @@ dependencies = [
   "soundfile",
   "dtw-python==1.7.4",
   "pesto-pitch==2.0.1",
+  # RPA, RCA and voicing measures, as the pitch-estimation literature computes them.
+  "mir_eval==0.8.2",
   # logging
   "pandas",
   "rich",

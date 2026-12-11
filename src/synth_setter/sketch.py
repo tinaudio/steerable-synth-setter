@@ -191,3 +191,22 @@ def pool_sketch_controls(
     if controls.shape[-1] == output_frames:
         return controls.clone()
     return F.adaptive_avg_pool1d(controls, output_frames)
+
+
+@jaxtyped(typechecker=beartype)
+def pool_stored_sketch(
+    controls: Float[torch.Tensor, f"batch {NUM_SKETCH_CONTROLS} frames"],
+    output_frames: int = SKETCH_STORAGE_FRAMES,
+) -> Float[torch.Tensor, f"batch {NUM_SKETCH_CONTROLS} output_frames"]:
+    """Pool extracted controls onto the storage grid: tracks averaged, pitch max-pooled.
+
+    The pooling ``SketchControlSpec.pitch_pooling`` records. Not
+    :func:`pool_sketch_controls`, which averages pitch too.
+
+    :param controls: Extracted loudness, centroid and pitch controls on the mel frame grid.
+    :param output_frames: Frames of the stored grid.
+    :returns: Controls as a dataset stores them.
+    """
+    tracks = F.adaptive_avg_pool1d(controls[:, :NUM_SKETCH_TRACK_ROWS], output_frames)
+    pitch = F.adaptive_max_pool1d(controls[:, SKETCH_PITCH_SLICE], output_frames)
+    return torch.cat((tracks, pitch), dim=1)
