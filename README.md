@@ -85,6 +85,13 @@ TOKIO_WORKER_THREADS=8 LANCE_IO_THREADS=8 LANCE_CPU_THREADS=8 \
 After each validation the audio probe renders validation predictions with the configured
 backend and logs `val_audio/*`. Disable it with `training.val_audio_probe=false`.
 
+Every validation is probed. The probe renders while training continues and is logged at
+its validation's step once it finishes; a validation waits only for an earlier probe still
+running, and the fit waits for the last. `logger=wandb` also gets the reference and
+prediction audio of the first `training.val_audio_probe_logged_audio_rows` rows. Targets are
+rendered once per run, under `val_audio_probe/reference/`.
+`training.val_audio_probe_blocking=true` holds each validation until its own probe is logged.
+
 ## Checkpoints
 
 `ckpt_path` takes a local path or a Hugging Face URI, `hf://<repo_id>[@<revision>]/<file>`, in
@@ -202,6 +209,18 @@ Rendering tests skip when SurgePy is not installed. WCLAP tests skip until
 `make wclap-bridge` and `make wclap-module` have run.
 `tests/test_export_e2e.py` exports the three tiny checkpoints and compares `solve.onnx` with
 `sample_batch`.
+
+`tests/test_train_validate_e2e.py` trains with a probe at every validation: on the default
+background path into an offline W&B run, and blocking with the targets staged as the
+predictions. The default path on real data, checked and packed to listen to:
+
+```bash
+synth-setter-train experiment=sketch datamodule.dataset_root=/path/to/dataset \
+    model.compile=false trainer.max_steps=100 trainer.min_steps=100 \
+    trainer.val_check_interval=20 trainer.limit_val_batches=1 logger=wandb
+python -m synth_setter.probe_check <run dir> --wandb-run <entity>/<project>/<run id>
+python -m synth_setter.probe_export <run dir>/val_audio_probe samples.lance samples.zip
+```
 
 ## Caveats
 

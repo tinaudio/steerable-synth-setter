@@ -1,8 +1,9 @@
 """Render a handful of validation predictions off the training loop and score how they sound.
 
 The first validation batch's leading samples are staged as a prediction dataset under
-``<probe_root>/step-<global_step>/``, rendered and scored in child processes, and logged as
-``val_audio/*`` at the next validation. A probe directory holds::
+``<probe_root>/step-<global_step>/``, rendered and scored in child processes while training
+continues, and logged as ``val_audio/*`` at that step. ``<probe_root>/reference/`` keeps each
+target's render for the later probes. A probe directory holds::
 
     step-<global_step>/
         predictions/   predictions.lance, sketch-targets-0.pt, sketch-meta.json
@@ -16,21 +17,23 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 import lance
 import torch
 from lightning import Callback, LightningModule, Trainer
+from lightning.pytorch.loggers import WandbLogger
 
 from synth_setter.audio_metrics import AGGREGATED_METRICS_FILENAME, load_aggregated_metrics
 from synth_setter.params import resolve_param_spec
-from synth_setter.predict import write_prediction_rows
+from synth_setter.predict import SOURCE_ROW_FIELD, write_prediction_rows
 from synth_setter.render import RenderConfig
 from synth_setter.sketch import SKETCH_CTRL_FIELD
 from synth_setter.sketch_adherence import (
@@ -61,6 +64,11 @@ _STDERR_TAIL_CHARS = 2000
 
 MISMATCHED_DIRNAME = "mismatched"
 PREDICTIONS_DATASET = "predictions.lance"
+REFERENCE_DIRNAME = "reference"
+PROBE_STEP_KEY = "val_audio/probe_step"
+# W&B key of one clip: staged row, then ``reference`` or ``prediction``.
+AUDIO_CLIP_KEY = "val_audio_clips/row_{row}_{label}"
+CLIP_FILES = {"reference": "target.wav", "prediction": "pred.wav"}
 
 # Sketch-aware probes also log each metric under ``val_audio/<condition>/<measure>``.
 _CONDITION_NAMESPACES = {
@@ -100,16 +108,19 @@ def scaled_timeout(
     return overhead_seconds + per_sample_seconds * batches
 
 
-def render_argv(predictions: Path, audio_dir: Path, settings: RenderConfig) -> list[str]:
+def render_argv(
+    predictions: Path, audio_dir: Path, settings: RenderConfig, reference_dir: Path | None = None
+) -> list[str]:
     """Build the command line that renders staged predictions in a child process.
 
     :param predictions: Predictions ``.lance`` dataset, or a directory of prediction and
         target-parameter tensors.
     :param audio_dir: Destination for the per-sample audio directories.
     :param settings: Render settings forwarded to the child.
+    :param reference_dir: Directory of kept target renders the child reuses and adds to.
     :returns: Argv list for :func:`subprocess.run`.
     """
-    return [
+    argv = [
         sys.executable,
         "-m",
         RENDER_MODULE,
@@ -118,6 +129,9 @@ def render_argv(predictions: Path, audio_dir: Path, settings: RenderConfig) -> l
         "--config",
         settings.model_dump_json(),
     ]
+    if reference_dir is not None:
+        argv += ["--reference-dir", str(reference_dir)]
+    return argv
 
 
 def audio_metrics_argv(audio_dir: Path, metrics_dir: Path, num_workers: int) -> list[str]:
@@ -202,8 +216,36 @@ def _stage_rows(
     )
 
 
+def _score_sketch(probe_dir: Path, n_samples: int) -> dict[str, float]:  # noqa: DOC502
+    """Score a rendered probe's sketch adherence in a child process.
+
+    A child process: the pitch model draws from torch's global generator, which the
+    training loop seeds its data loaders from.
+
+    :param probe_dir: Rendered probe directory with staged sketch targets.
+    :param n_samples: Staged row count, for the stage budget.
+    :returns: ``sketch_*`` adherence metrics.
+    :raises subprocess.CalledProcessError: on a non-zero stage exit.
+    :raises subprocess.TimeoutExpired: when the stage exceeds its budget.
+    """
+    _run_captured(
+        [sys.executable, "-m", _SKETCH_ADHERENCE_MODULE, str(probe_dir)],
+        "sketch",
+        timeout=scaled_timeout(
+            n_samples,
+            overhead_seconds=METRICS_TIMEOUT_OVERHEAD_SECONDS,
+            per_sample_seconds=METRICS_TIMEOUT_PER_SAMPLE_SECONDS,
+        ),
+    )
+    return load_sketch_adherence(probe_dir)
+
+
 def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
-    probe_dir: Path, step: int, settings: RenderConfig, num_workers: int
+    probe_dir: Path,
+    step: int,
+    settings: RenderConfig,
+    num_workers: int,
+    reference_dir: Path | None = None,
 ) -> dict[str, float]:
     """Render one staged probe directory and score its audio and sketch adherence.
 
@@ -212,6 +254,7 @@ def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
     :param step: Training step, for log lines.
     :param settings: Render settings forwarded to the render stage.
     :param num_workers: Process-pool width of the metrics pass.
+    :param reference_dir: Directory of kept target renders the render stage reuses.
     :returns: Aggregated ``<metric>_<stat>`` names to values, plus ``sketch_*`` adherence
         when sketch targets were staged; not yet namespaced.
     :raises subprocess.CalledProcessError: propagated from a non-zero stage exit.
@@ -226,39 +269,35 @@ def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
 
     log.info("val audio probe: rendering %s samples at step %s", n_samples, step)
     _run_captured(
-        render_argv(predictions_dir / PREDICTIONS_DATASET, audio_dir, settings),
+        render_argv(predictions_dir / PREDICTIONS_DATASET, audio_dir, settings, reference_dir),
         "render",
-        # Each sample renders twice: prediction and target.
+        # Each sample renders at most twice: prediction and target.
         timeout=scaled_timeout(
             n_samples * 2,
             overhead_seconds=RENDER_TIMEOUT_OVERHEAD_SECONDS,
             per_sample_seconds=RENDER_TIMEOUT_PER_SAMPLE_SECONDS,
         ),
     )
-    _run_captured(
-        audio_metrics_argv(audio_dir, metrics_dir, num_workers),
-        "metrics",
-        timeout=scaled_timeout(
-            n_samples,
-            workers=num_workers,
-            overhead_seconds=METRICS_TIMEOUT_OVERHEAD_SECONDS,
-            per_sample_seconds=METRICS_TIMEOUT_PER_SAMPLE_SECONDS,
-        ),
-    )
-    scored = load_aggregated_metrics(metrics_dir / AGGREGATED_METRICS_FILENAME)
-    if (predictions_dir / SKETCH_TARGETS_FILENAME).is_file():
-        # A child process: the pitch model draws from torch's global generator, which the
-        # training loop seeds its data loaders from.
+    # The two scoring stages read the same renders and run side by side.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="val-audio-sketch") as pool:
+        sketch = (
+            pool.submit(_score_sketch, probe_dir, n_samples)
+            if (predictions_dir / SKETCH_TARGETS_FILENAME).is_file()
+            else None
+        )
         _run_captured(
-            [sys.executable, "-m", _SKETCH_ADHERENCE_MODULE, str(probe_dir)],
-            "sketch",
+            audio_metrics_argv(audio_dir, metrics_dir, num_workers),
+            "metrics",
             timeout=scaled_timeout(
                 n_samples,
+                workers=num_workers,
                 overhead_seconds=METRICS_TIMEOUT_OVERHEAD_SECONDS,
                 per_sample_seconds=METRICS_TIMEOUT_PER_SAMPLE_SECONDS,
             ),
         )
-        scored.update(load_sketch_adherence(probe_dir))
+        scored = load_aggregated_metrics(metrics_dir / AGGREGATED_METRICS_FILENAME)
+        if sketch is not None:
+            scored.update(sketch.result())
     return scored
 
 
@@ -270,6 +309,9 @@ def run_audio_probe(  # noqa: DOC502 — raised by the subprocess.run calls
     num_workers: int = 2,
 ) -> dict[str, float]:
     """Render the staged predictions, score them, and return the metrics.
+
+    The staged conditions run side by side. Target renders are kept in ``reference/`` beside
+    ``probe_dir`` and reused, so every probe of a run scores against the same reference audio.
 
     :param probe_dir: Directory holding a ``predictions/`` subdir with a staged prediction
         dataset; ``audio/`` and ``metrics/`` are written beside it.
@@ -283,15 +325,26 @@ def run_audio_probe(  # noqa: DOC502 — raised by the subprocess.run calls
     :raises ValueError: when the metrics CSV is missing a required stat column.
     """
     sketch_aware = (probe_dir / PREDICTIONS_DIRNAME / SKETCH_TARGETS_FILENAME).is_file()
+    conditions = [
+        condition
+        for condition in _CONDITION_NAMESPACES
+        if (probe_dir / condition / PREDICTIONS_DIRNAME).is_dir()
+    ]
+    reference_dir = probe_dir.parent / REFERENCE_DIRNAME
     metrics: dict[str, float] = {}
-    for condition in _CONDITION_NAMESPACES:
-        condition_dir = probe_dir / condition
-        if not (condition_dir / PREDICTIONS_DIRNAME).is_dir():
-            continue
-        scored = _render_and_score(condition_dir, step, settings, num_workers)
-        for name, value in scored.items():
-            for key in probe_metric_keys(condition, name, sketch_aware=sketch_aware):
-                metrics[key] = value
+    with ThreadPoolExecutor(
+        max_workers=max(1, len(conditions)), thread_name_prefix="val-audio-condition"
+    ) as pool:
+        scored_conditions = pool.map(
+            lambda condition: _render_and_score(
+                probe_dir / condition, step, settings, num_workers, reference_dir
+            ),
+            conditions,
+        )
+        for condition, scored in zip(conditions, scored_conditions, strict=True):
+            for name, value in scored.items():
+                for key in probe_metric_keys(condition, name, sketch_aware=sketch_aware):
+                    metrics[key] = value
     return metrics
 
 
@@ -310,11 +363,30 @@ def _stderr_tail(exc: BaseException) -> str:
     return stderr[-_STDERR_TAIL_CHARS:]
 
 
-class ValAudioProbe(Callback):
-    """Render a fixed handful of validation predictions off-loop and log audio metrics.
+class _Staged(NamedTuple):
+    """One staged probe.
 
-    Metrics are logged at the next validation. At most one probe is in flight: a validation that
-    finds one still running is skipped. A probe failure is logged, never raised.
+    .. attribute :: probe_dir
+       The probe's ``step-<global_step>/`` directory.
+    .. attribute :: step
+       ``global_step`` of the validation that staged it.
+    .. attribute :: log_step
+       Step the loggers record that validation's own metrics at.
+    """
+
+    probe_dir: Path
+    step: int
+    log_step: int
+
+
+class ValAudioProbe(Callback):
+    """Render a fixed handful of validation predictions off-loop and log how they sound.
+
+    Every validation is probed. A probe renders while training continues and is logged, with
+    its audio, at the step it was staged, as soon as it finishes or when training ends. One
+    probe runs at a time: a validation that finds the previous one still running waits for
+    it. A probe failure is logged, never raised. ``blocking`` holds each validation until its
+    own probe is logged instead.
     """
 
     def __init__(
@@ -325,6 +397,8 @@ class ValAudioProbe(Callback):
         sample_rate: int,
         param_spec: str,
         num_samples: int = 5,
+        logged_audio_rows: int = 3,
+        blocking: bool = False,
     ) -> None:
         """Initialize the probe.
 
@@ -334,17 +408,23 @@ class ValAudioProbe(Callback):
         :param sample_rate: Render sample rate in Hz, staged for sketch-adherence scoring.
         :param param_spec: Registered name of the spec staged rows are quantized with.
         :param num_samples: Upper bound on samples taken from the first val batch.
+        :param logged_audio_rows: Leading staged rows whose reference and prediction audio
+            go to W&B with each probe.
+        :param blocking: Hold each validation until its own probe is rendered, scored and
+            logged.
         """
         super().__init__()
         self.probe_root = Path(probe_root)
         self.num_samples = num_samples
+        self.logged_audio_rows = logged_audio_rows
+        self.blocking = blocking
         self.sample_rate = sample_rate
         self.param_spec = param_spec
         self._probe_fn = probe_fn
         self._pool: ThreadPoolExecutor | None = None
-        self._future: Future[dict[str, float]] | None = None
-        self._future_step: int | None = None
-        self._staged: tuple[Path, int] | None = None
+        # The probe in flight: its result and what was staged.
+        self._running: tuple[Future[dict[str, float]], _Staged] | None = None
+        self._staged: _Staged | None = None
 
     def on_validation_batch_end(
         self,
@@ -402,7 +482,12 @@ class ValAudioProbe(Callback):
                 staged.roll(1, dims=0),
                 sources=[f"row {(row - 1) % rows}" for row in range(rows)],
             )
-        self._staged = (probe_dir, trainer.global_step)
+        self._staged = _Staged(
+            probe_dir,
+            trainer.global_step,
+            # What Lightning's logger connector stamps this validation's metrics with.
+            trainer.fit_loop.epoch_loop._batches_that_stepped,
+        )
 
     def _stage_sketch(
         self, predictions_dir: Path, pl_module: LightningModule, sketch: torch.Tensor
@@ -474,37 +559,93 @@ class ValAudioProbe(Callback):
         (predictions_dir / SKETCH_SOURCES_FILENAME).write_text(json.dumps(sources))
 
     def on_validation_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        """Log a finished probe's metrics, then launch one for the samples just staged.
+        """Launch the probe just staged, after the previous one is logged.
 
-        :param trainer: Unused; present for the Lightning hook signature.
-        :param pl_module: Receives the harvested metrics via ``log_dict``.
+        :param trainer: Supplies the loggers.
+        :param pl_module: Unused; present for the Lightning hook signature.
         """
-        self._harvest(pl_module)
-        self._launch()
+        if self._staged is None:
+            return
+        staged, self._staged = self._staged, None
+        if self._running is not None and not self._running[0].done():
+            log.info(
+                "val audio probe from step %s still running; the step-%s validation waits for it.",
+                self._running[1].step,
+                staged.step,
+            )
+        self._harvest(trainer, wait=True)
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="val-audio-probe")
+        self._running = (self._pool.submit(self._probe_fn, staged.probe_dir, staged.step), staged)
+        if self.blocking:
+            self._harvest(trainer, wait=True)
+
+    def on_train_batch_end(
+        self,
+        trainer: Trainer,
+        pl_module: LightningModule,
+        outputs: object,
+        batch: object,
+        batch_idx: int,
+    ) -> None:
+        """Log the probe in flight once it has finished.
+
+        :param trainer: Supplies the loggers.
+        :param pl_module: Unused; present for the Lightning hook signature.
+        :param outputs: Unused; present for the Lightning hook signature.
+        :param batch: Unused; present for the Lightning hook signature.
+        :param batch_idx: Unused; present for the Lightning hook signature.
+        """
+        self._harvest(trainer, wait=False)
+
+    def on_train_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        """Wait for the last probe and log it before the loggers close.
+
+        :param trainer: Supplies the loggers.
+        :param pl_module: Unused; present for the Lightning hook signature.
+        """
+        self._harvest(trainer, wait=True)
 
     def teardown(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
-        """Stop accepting new probes; the in-flight one is left to finish.
+        """Stop accepting new probes; one still in flight is left to finish, unlogged.
 
-        No ``cancel_futures``: the final probe's renders and metrics are still written.
+        A fit that completes has logged its last probe in ``on_train_end``; one that is
+        interrupted has not. No ``cancel_futures``: the renders and metrics are still written.
 
         :param trainer: Unused; present for the Lightning hook signature.
         :param pl_module: Unused; present for the Lightning hook signature.
         :param stage: Unused; present for the Lightning hook signature.
         """
+        if self._running is not None:
+            log.warning(
+                "val audio probe from step %s was still running when the run stopped; its "
+                "metrics and audio are not logged.",
+                self._running[1].step,
+            )
         if self._pool is not None:
             self._pool.shutdown(wait=False)
 
-    def _harvest(self, pl_module: LightningModule) -> None:
-        """Log the in-flight probe's metrics if it has finished; no-op while it runs.
+    def _harvest(self, trainer: Trainer, *, wait: bool) -> None:
+        """Log the probe in flight if it has finished, or once it has when ``wait`` is set.
 
-        :param pl_module: Receives the harvested metrics via ``log_dict``.
+        :param trainer: Supplies the loggers.
+        :param wait: Block until the probe finishes; its stages carry their own timeouts.
         """
-        if self._future is None or not self._future.done():
+        if self._running is None:
             return
-        future, step = self._future, self._future_step
-        self._future, self._future_step = None, None
+        future, staged = self._running
+        step = staged.step
+        if not wait and not future.done():
+            return
+        self._running = None
+        waited_from = time.monotonic()
         try:
             metrics = future.result()
+            waited = time.monotonic() - waited_from
+            if waited >= 1.0:
+                log.info("val audio probe: training waited %.1f s for step %s", waited, step)
+            if metrics:
+                self._log(trainer, staged, metrics)
         except Exception as exc:
             tail = _stderr_tail(exc)
             log.warning(
@@ -513,44 +654,71 @@ class ValAudioProbe(Callback):
                 exc,
                 f"\nstderr tail:\n{tail}" if tail else "",
             )
-            return
-        if not metrics:
-            return
-        pl_module.log_dict(
-            {**metrics, "val_audio/probe_step": float(step)},
-            on_step=False,
-            on_epoch=True,
-            rank_zero_only=True,
-        )
 
-    def _launch(self) -> None:
-        """Submit the staged probe, or discard it while an earlier probe is still running."""
-        if self._staged is None:
+    def _log(self, trainer: Trainer, staged: _Staged, metrics: dict[str, float]) -> None:
+        """Send one probe's metrics, and its audio where the logger takes audio.
+
+        Sent to the loggers directly, at the step of the validation that staged the probe:
+        ``LightningModule.log`` would record them at the step training has reached by now.
+
+        :param trainer: Supplies the loggers.
+        :param staged: The probe that was rendered.
+        :param metrics: Fully namespaced metric values.
+        """
+        if not trainer.is_global_zero:
             return
-        probe_dir, step = self._staged
-        self._staged = None
-        if self._future is not None:
-            log.info(
-                "val audio probe from step %s still running; skipping the step-%s probe.",
-                self._future_step,
-                step,
-            )
-            shutil.rmtree(probe_dir, ignore_errors=True)
-            return
-        if self._pool is None:
-            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="val-audio-probe")
-        self._future = self._pool.submit(self._probe_fn, probe_dir, step)
-        self._future_step = step
+        scalars = {**metrics, PROBE_STEP_KEY: float(staged.step)}
+        for logger in trainer.loggers:
+            if isinstance(logger, WandbLogger):
+                # One history row, so the clips sit on the step of the metrics they explain.
+                logger.experiment.log(
+                    {
+                        **scalars,
+                        **self._wandb_clips(staged.probe_dir, staged.step),
+                        "trainer/global_step": staged.log_step,
+                    }
+                )
+            else:
+                logger.log_metrics(scalars, step=staged.log_step)
+            logger.save()
+
+    def _wandb_clips(self, probe_dir: Path, step: int) -> dict[str, object]:
+        """Wrap the leading rows' reference and prediction renders as W&B audio.
+
+        :param probe_dir: Rendered probe directory.
+        :param step: Training step, for the captions.
+        :returns: W&B audio objects keyed by :data:`AUDIO_CLIP_KEY`.
+        """
+        # Lazy import: only a W&B run needs it.
+        import wandb
+
+        staged = lance.dataset(str(probe_dir / PREDICTIONS_DIRNAME / PREDICTIONS_DATASET))
+        rows = staged.to_table(columns=[SOURCE_ROW_FIELD])[SOURCE_ROW_FIELD].to_pylist()
+        clips: dict[str, object] = {}
+        for row in rows[: self.logged_audio_rows]:
+            for label, filename in CLIP_FILES.items():
+                clips[AUDIO_CLIP_KEY.format(row=row, label=label)] = wandb.Audio(
+                    str(probe_dir / AUDIO_DIRNAME / f"sample_{row}" / filename),
+                    caption=f"step {step} row {row} {label}",
+                )
+        return clips
 
 
 def build_val_audio_probe(
-    *, probe_root: Path, settings: RenderConfig, num_samples: int
+    *,
+    probe_root: Path,
+    settings: RenderConfig,
+    num_samples: int,
+    logged_audio_rows: int = 3,
+    blocking: bool = False,
 ) -> ValAudioProbe:
     """Build the probe callback that renders and scores with ``settings``.
 
     :param probe_root: Directory each ``step-<global_step>/`` probe is written under.
     :param settings: Render settings of the probe's renders.
     :param num_samples: Upper bound on samples taken from the first val batch.
+    :param logged_audio_rows: Leading staged rows whose audio goes to W&B with each probe.
+    :param blocking: Hold each validation until its own probe is logged.
     :returns: The callback to hand to the trainer.
     """
     return ValAudioProbe(
@@ -559,4 +727,6 @@ def build_val_audio_probe(
         sample_rate=settings.sample_rate,
         param_spec=settings.param_spec,
         num_samples=num_samples,
+        logged_audio_rows=logged_audio_rows,
+        blocking=blocking,
     )

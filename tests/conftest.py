@@ -33,6 +33,9 @@ WCLAP_OVERRIDES = (
 # Set in CI: an unavailable wclap backend fails instead of skipping.
 _REQUIRE_WCLAP_ENV = "SYNTH_SETTER_REQUIRE_WCLAP"
 
+# Local runs execute the model on the GPU; CI has none.
+ACCELERATOR = "gpu" if torch.cuda.is_available() else "cpu"
+
 # An unbounded pool oversubscribes shared runners.
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 

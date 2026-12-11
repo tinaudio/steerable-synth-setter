@@ -64,6 +64,10 @@ def _val_audio_probe(cfg: DictConfig) -> Callback | None:
         probe_root=Path(cfg.paths.output_dir) / "val_audio_probe",
         settings=RenderConfig.from_cfg(cfg.render),
         num_samples=num_samples,
+        logged_audio_rows=int(
+            OmegaConf.select(cfg, "training.val_audio_probe_logged_audio_rows", default=3)
+        ),
+        blocking=bool(OmegaConf.select(cfg, "training.val_audio_probe_blocking", default=False)),
     )
 
 

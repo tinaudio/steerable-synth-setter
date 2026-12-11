@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
+import shutil
 from collections.abc import Generator, Mapping
 from importlib import import_module
 from pathlib import Path
@@ -785,12 +788,65 @@ def make_renderer(config: RenderConfig) -> SurgePyRenderer | WclapRenderer:
     return SurgePyRenderer(config)
 
 
+def _write_reference(
+    renderer: SurgePyRenderer | WclapRenderer,
+    target_row: np.ndarray,
+    target_wav: Path,
+    config: RenderConfig,
+    reference_dir: Path | None,
+) -> None:
+    """Write a target's render to ``target_wav``, from ``reference_dir`` when it holds one.
+
+    A reference is keyed by the target row and the render settings. The first render of a
+    key is kept; concurrent writers all end up with that one.
+
+    :param renderer: Renderer for a reference not rendered yet.
+    :param target_row: Model-space target row.
+    :param target_wav: Destination file.
+    :param config: Render settings.
+    :param reference_dir: Directory of kept references; ``None`` renders every time.
+    """
+    spec = resolve_param_spec(config.param_spec)
+
+    def render(path: Path) -> None:
+        synth_params, note_values = decode_model_output(target_row, spec)
+        note_params = require_note_params(note_values)
+        audio = renderer.render(
+            synth_params,
+            int(note_params["pitch"]),
+            config.velocity,
+            note_params["note_start_and_end"],
+        )
+        write_wav(path, audio, config.sample_rate)
+
+    if reference_dir is None:
+        render(target_wav)
+        return
+    key = hashlib.sha256(
+        np.ascontiguousarray(target_row, dtype=np.float32).tobytes()
+        + config.model_dump_json().encode()
+    ).hexdigest()
+    kept = reference_dir / f"{key}.wav"
+    if not kept.is_file():
+        reference_dir.mkdir(parents=True, exist_ok=True)
+        fresh = reference_dir / f"{key}.{os.getpid()}.partial.wav"
+        render(fresh)
+        try:
+            # A link fails when another writer published first; a rename would replace it.
+            os.link(fresh, kept)
+        except FileExistsError:
+            pass
+        fresh.unlink()
+    shutil.copyfile(kept, target_wav)
+
+
 def _render_pair(
     renderer: SurgePyRenderer | WclapRenderer,
     row_params: np.ndarray,
     target_row: np.ndarray,
     sample_dir: Path,
     config: RenderConfig,
+    reference_dir: Path | None = None,
 ) -> None:
     """Render one prediction and its target into ``sample_dir``.
 
@@ -802,6 +858,8 @@ def _render_pair(
     :param target_row: Model-space target row.
     :param sample_dir: Destination directory; created if absent.
     :param config: Render settings.
+    :param reference_dir: Directory of kept target renders to reuse and add to; ``None``
+        renders the target every time.
     """
     spec = resolve_param_spec(config.param_spec)
     sample_dir.mkdir(parents=True, exist_ok=True)
@@ -824,14 +882,7 @@ def _render_pair(
 
     target_synth_params, target_note_values = decode_model_output(target_row, spec)
     target_note_params = require_note_params(target_note_values)
-    target_audio = renderer.render(
-        target_synth_params,
-        int(target_note_params["pitch"]),
-        config.velocity,
-        target_note_params["note_start_and_end"],
-    )
-
-    write_wav(sample_dir / "target.wav", target_audio, config.sample_rate)
+    _write_reference(renderer, target_row, sample_dir / "target.wav", config, reference_dir)
     write_wav(sample_dir / "pred.wav", pred_audio, config.sample_rate)
     _write_params_csv(
         sample_dir / "params.csv",
@@ -876,7 +927,9 @@ def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig
         current_offset += pred_params.shape[0]
 
 
-def render_prediction_table(table: Path, output_dir: Path, config: RenderConfig) -> int:
+def render_prediction_table(
+    table: Path, output_dir: Path, config: RenderConfig, reference_dir: Path | None = None
+) -> int:
     """Render a prediction dataset to ``sample_<source_row>`` directories, resumably.
 
     Rows whose directory exists are skipped; nothing checks that it came from the same
@@ -885,11 +938,11 @@ def render_prediction_table(table: Path, output_dir: Path, config: RenderConfig)
     :param table: Dataset written by :func:`synth_setter.predict.predict`.
     :param output_dir: Destination for the per-sample directories.
     :param config: Render settings.
+    :param reference_dir: Directory of kept target renders to reuse and add to; ``None``
+        renders every target.
     :returns: Number of rows rendered by this call.
     """
-    # Lazy imports: rendering from tensor files needs neither.
-    import shutil
-
+    # Lazy import: rendering from tensor files does not need it.
     import lance
 
     from synth_setter.predict import (
@@ -920,6 +973,7 @@ def render_prediction_table(table: Path, output_dir: Path, config: RenderConfig)
             np.asarray(target, dtype=np.float32),
             partial,
             config,
+            reference_dir,
         )
         partial.rename(sample_dir)
         rendered += 1
@@ -944,10 +998,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--config", required=True, help="RenderConfig as JSON (RenderConfig.model_dump_json())."
     )
+    parser.add_argument(
+        "--reference-dir",
+        type=Path,
+        help="Keep each target's render here and reuse it; datasets only.",
+    )
     args = parser.parse_args(argv)
     config = RenderConfig.model_validate_json(args.config)
     if args.pred_dir.suffix == ".lance":
-        render_prediction_table(args.pred_dir, args.output_dir, config)
+        render_prediction_table(args.pred_dir, args.output_dir, config, args.reference_dir)
     else:
         render_prediction_dir(args.pred_dir, args.output_dir, config)
 

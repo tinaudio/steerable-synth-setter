@@ -157,6 +157,11 @@ training:
   val_audio_probe: true
   # Taken from the first val batch; two renders each.
   val_audio_probe_samples: 5
+  # Leading probe rows whose reference and prediction audio go to W&B, ~0.7 MB a clip.
+  val_audio_probe_logged_audio_rows: 3
+  # Hold each validation until its probe is rendered and logged. Off, a probe renders while
+  # training continues; a validation waits only for a previous probe still running.
+  val_audio_probe_blocking: false
 
 # Render settings for the probe and eval.
 render:
