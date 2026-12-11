@@ -1,0 +1,42 @@
+# @package _global_
+
+# Evaluate a checkpoint written by synth-setter-train. Composes train.yaml, so the same
+# experiment file selects the same `model` and `datamodule` the checkpoint was trained with:
+#
+#   synth-setter-eval experiment=sketch_mel ckpt_path=/path/to/last.ckpt \
+#       datamodule.dataset_root=/path/to/dataset
+
+defaults:
+  - train
+  - override logger: null # or `logger=csv`, `logger=wandb`
+  - _self_
+
+task_name: eval
+
+# test | validate | predict
+mode: test
+# Local Lightning checkpoint to evaluate.
+ckpt_path: ???
+# Unseeded by default, as the existing results were: sampling noise then differs between
+# two evaluations of one checkpoint. Set an integer to make an evaluation repeatable.
+seed: null
+
+# Predict-mode post-processing; gated off so `mode: predict` alone only writes
+# ${paths.output_dir}/predictions.
+evaluation:
+  # Render each prediction and its target parameters with SurgePy into
+  # ${paths.output_dir}/audio/sample_<i>/{pred.wav,target.wav,params.csv}.
+  render_vst: false
+  # Score the rendered pairs into ${paths.output_dir}/metrics/.
+  compute_metrics: false
+  # Process-pool width of the metrics pass.
+  num_workers: 1
+
+callbacks:
+  # Nothing is trained, so nothing is checkpointed and no learning rate is stepped.
+  model_checkpoint: null
+  lr_monitor: null
+  prediction_writer:
+    _target_: synth_setter.utils.PredictionWriter
+    output_dir: ${paths.output_dir}/predictions
+    write_interval: batch

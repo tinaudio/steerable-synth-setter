@@ -1,0 +1,15 @@
+# @package _global_
+
+# Sketch conditioning plus a fourth, independently dropped control group derived from the
+# stored mel (514 channels). No extra column is read: the loader standardises the mel with
+# the dataset statistics, averages its two channels, and mean-pools it onto the 32-frame
+# sketch grid.
+
+defaults:
+  - sketch
+
+run_name: abl2m_cond_mel
+
+model:
+  sketch_controls:
+    profile: music_mel

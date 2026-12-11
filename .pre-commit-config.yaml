@@ -1,0 +1,106 @@
+default_language_version:
+  python: python3.12
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.4.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-docstring-first
+      - id: check-yaml
+      - id: detect-private-key
+      - id: check-toml
+      - id: check-case-conflict
+      - id: check-added-large-files
+      - id: check-json
+      - id: debug-statements
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.16
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      # jaxtyping + beartype on modeling callables; see .model-typing-baseline.txt.
+      - id: model-typing
+        name: model-typing
+        entry: uv run --no-sync python scripts/lint_model_typing.py
+        language: system
+        pass_filenames: false
+        files: >-
+          (?x)^(
+            \.model-typing-baseline\.txt|
+            scripts/lint_model_typing\.py|
+            src/synth_setter/model\.py|
+            src/synth_setter/networks\.py
+          )$
+      # Nothing private by name in a tracked file; see the script for the patterns.
+      - id: public-names
+        name: public-names
+        entry: python scripts/lint_public_names.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: pyright
+        name: pyright
+        entry: uv run --no-sync pyright
+        language: system
+        types: [python]
+        pass_filenames: false
+
+  - repo: https://github.com/python-jsonschema/check-jsonschema
+    rev: 0.29.4
+    hooks:
+      - id: check-github-workflows
+
+  - repo: https://github.com/abravalheri/validate-pyproject
+    rev: v0.25
+    hooks:
+      - id: validate-pyproject
+
+  - repo: https://github.com/jorisroovers/gitlint
+    rev: v0.19.1
+    hooks:
+      - id: gitlint
+
+  - repo: local
+    hooks:
+      - id: docformatter
+        name: docformatter
+        entry: docformatter
+        language: python
+        types: [python]
+        additional_dependencies: ["docformatter[tomli]==1.7.4"]
+        args: [--in-place]
+
+  - repo: https://github.com/econchick/interrogate
+    rev: 1.7.0
+    hooks:
+      - id: interrogate
+        language_version: python3.12
+        # Exemptions inherited from the files these modules were distilled from.
+        exclude: >-
+          (?x)^(
+            src/synth_setter/metrics\.py|
+            src/synth_setter/model\.py|
+            src/synth_setter/networks\.py|
+            src/synth_setter/params\.py|
+            tests/.*
+          )$
+
+  - repo: https://github.com/jsh9/pydoclint
+    rev: 0.8.3
+    hooks:
+      - id: pydoclint
+
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.2.4
+    hooks:
+      - id: codespell
+        args:
+          - --skip=logs/**,data/**,uv.lock
+          - --ignore-words-list=ot

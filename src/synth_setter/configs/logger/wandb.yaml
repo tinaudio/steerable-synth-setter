@@ -1,0 +1,9 @@
+wandb:
+  _target_: lightning.pytorch.loggers.wandb.WandbLogger
+  name: ${experiment_name}_${run_name}
+  group: ${experiment_name}
+  tags: ${tags}
+  save_dir: "${paths.output_dir}"
+  project: "${oc.env:WANDB_PROJECT,synth-setter}"
+  entity: ${oc.env:WANDB_ENTITY,null}
+  log_model: false

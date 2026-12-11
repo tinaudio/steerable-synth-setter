@@ -1,0 +1,15 @@
+src/synth_setter/eval.py
+    DOC503: Function `_run_predict_postprocessing` exceptions in the "Raises" section in the docstring do not match those in the function body. Raised exceptions in the docstring: ['ValueError', 'subprocess.CalledProcessError', 'subprocess.TimeoutExpired']. Raised exceptions in the body: ['ValueError'].
+--------------------
+src/synth_setter/params.py
+    DOC201: Method `Parameter.__len__` does not have a return section in docstring
+    DOC201: Method `Parameter.sample` does not have a return section in docstring
+    DOC201: Method `Parameter.encode` does not have a return section in docstring
+    DOC201: Method `Parameter.decode` does not have a return section in docstring
+    DOC602: Class `ContinuousParameter`: Class docstring contains more class attributes than in actual class attributes.  (Please read https://jsh9.github.io/pydoclint/checking_class_attributes.html on how to correctly document class attributes.)
+    DOC603: Class `ContinuousParameter`: Class docstring attributes are different from actual class attributes. (Or could be other formatting issues: https://jsh9.github.io/pydoclint/violation_codes.html#notes-on-doc103 ). Arguments in the docstring but not in the actual class attributes: [constant_val: , constant_val_p: , max: , min: ]. (Please read https://jsh9.github.io/pydoclint/checking_class_attributes.html on how to correctly document class attributes.)
+    DOC602: Class `NoteDurationParameter`: Class docstring contains more class attributes than in actual class attributes.  (Please read https://jsh9.github.io/pydoclint/checking_class_attributes.html on how to correctly document class attributes.)
+    DOC603: Class `NoteDurationParameter`: Class docstring attributes are different from actual class attributes. (Or could be other formatting issues: https://jsh9.github.io/pydoclint/violation_codes.html#notes-on-doc103 ). Arguments in the docstring but not in the actual class attributes: [max_note_duration_seconds: ]. (Please read https://jsh9.github.io/pydoclint/checking_class_attributes.html on how to correctly document class attributes.)
+    DOC602: Class `ParamSpec`: Class docstring contains more class attributes than in actual class attributes.  (Please read https://jsh9.github.io/pydoclint/checking_class_attributes.html on how to correctly document class attributes.)
+    DOC603: Class `ParamSpec`: Class docstring attributes are different from actual class attributes. (Or could be other formatting issues: https://jsh9.github.io/pydoclint/violation_codes.html#notes-on-doc103 ). Arguments in the docstring but not in the actual class attributes: [note_params: , synth_params: ]. (Please read https://jsh9.github.io/pydoclint/checking_class_attributes.html on how to correctly document class attributes.)
+--------------------

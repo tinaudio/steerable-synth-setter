@@ -1,0 +1,19 @@
+{
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.12",
+  "include": [
+    "src",
+    "scripts",
+    "tests"
+  ],
+  "exclude": [
+    "src/synth_setter/audio_metrics.py",
+    "src/synth_setter/metrics.py",
+    "src/synth_setter/model.py",
+    "src/synth_setter/networks.py",
+    "src/synth_setter/params.py",
+    "src/synth_setter/probe.py"
+  ],
+  "reportMissingImports": false,
+  "reportMissingTypeStubs": false
+}

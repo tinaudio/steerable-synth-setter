@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and type-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # pyright and the typing lint import the project, so the environment is needed.
+      - name: Install
+        run: uv sync --frozen --extra cpu
+      - name: Pre-commit
+        env:
+          # The typing baseline is frozen against the pull request base, or against the
+          # pushed commit itself on a branch push.
+          MODEL_TYPING_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+          SKIP: gitlint
+        run: uv run --no-sync pre-commit run --all-files --show-diff-on-failure
+
+  e2e:
+    name: End-to-end tests (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # The first run builds SurgePy from source; the uv cache keeps the wheel afterwards.
+      - name: Install
+        run: uv sync --frozen --extra cpu
+      # Training, evaluation, SurgePy rendering, the audio probe and seeded determinism.
+      # The compiled-path regression test needs a CUDA GPU: run `make test-gpu` on one.
+      - name: Pytest
+        run: uv run --no-sync pytest -m "not gpu" -ra

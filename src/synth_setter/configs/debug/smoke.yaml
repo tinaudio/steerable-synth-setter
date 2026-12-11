@@ -1,0 +1,49 @@
+# @package _global_
+
+# CPU-sized run for the end-to-end tests: the production data shapes and code paths with a
+# model small enough to train in seconds. Not a recipe for real experiments.
+
+model:
+  encoder:
+    d_model: 64
+    n_heads: 4
+    n_layers: 2
+    # Near-non-overlapping patches cut the encoder's token count by more than half.
+    patch_stride: 15
+  vector_field:
+    projection:
+      num_tokens: 16
+    num_layers: 2
+    d_model: 64
+    num_heads: 4
+    d_ff: 64
+  # A hundred times the production rate, so a few hundred steps show real learning.
+  optimizer:
+    lr: 1e-2
+  validation_sample_steps: 4
+  test_sample_steps: 4
+  compile: false
+
+datamodule:
+  batch_size: 16
+  num_workers: 0
+  persistent_workers: false
+
+trainer:
+  accelerator: cpu
+  precision: 32
+  deterministic: true
+  min_steps: 400
+  max_steps: 400
+  log_every_n_steps: 1
+  val_check_interval: 200
+  limit_val_batches: 2
+
+callbacks:
+  model_checkpoint:
+    every_n_train_steps: 200
+  model_summary: null
+  rich_progress_bar: null
+
+training:
+  val_audio_probe: false

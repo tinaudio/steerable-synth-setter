@@ -1,0 +1,171 @@
+# @package _global_
+
+# Every hyperparameter of the three experiments, in one file. The experiments
+# (configs/experiment/{baseline,sketch,sketch_mel}.yaml) differ from this file only in
+# `model.sketch_controls` and `run_name`.
+#
+#   synth-setter-train experiment=sketch_mel datamodule.dataset_root=/path/to/dataset
+
+defaults:
+  - _self_
+  - logger: csv # or `logger=wandb`
+  - hydra: default
+  - experiment: null
+  # debug=smoke shrinks the run to a CPU-sized model for the end-to-end tests
+  - debug: null
+
+task_name: train
+experiment_name: surge-simple-onehot
+run_name: ???
+tags:
+  - surge
+  - ${experiment_name}
+  - ${run_name}
+
+# A seed of 0 or null skips seeding entirely.
+seed: 3407
+train: true
+# Lightning checkpoint to resume from.
+ckpt_path: null
+float32_matmul_precision: high
+
+paths:
+  root_dir: ${oc.env:PROJECT_ROOT,${hydra:runtime.cwd}}
+  log_dir: ${paths.root_dir}/logs/
+  output_dir: ${hydra:runtime.output_dir}
+
+datamodule:
+  _target_: synth_setter.data.LanceVSTDataModule
+  # Directory holding train.lance, val.lance, test.lance and stats.npz.
+  dataset_root: ???
+  batch_size: 128
+  # Minibatch optimal-transport coupling of noise to parameters (training split only).
+  ot: true
+  # One key drives both sides, so the loader and the model cannot disagree.
+  sketch: ${model.sketch_controls}
+  # Train, test, and predict worker count; size against host RAM, not cores. Noise is
+  # drawn per worker, so this value is part of the seed.
+  num_workers: 4
+  # Validation is intentionally in-process to avoid a second worker pool.
+  val_num_workers: 0
+  persistent_workers: true
+  prefetch_factor: null
+
+model:
+  _target_: synth_setter.model.VSTFlowMatchingModule
+
+  # mel (2, 128, 401) -> 8 conditioning slots, one per vector-field layer
+  encoder:
+    _target_: synth_setter.networks.AudioSpectrogramTransformer
+    d_model: 512
+    n_heads: 8
+    n_layers: 8
+    n_conditioning_outputs: ${model.vector_field.num_layers}
+    patch_size: 16
+    patch_stride: 10
+    input_channels: 2
+    spec_shape: [128, 401]
+
+  vector_field:
+    _target_: synth_setter.networks.ApproxEquivTransformer
+    projection:
+      _target_: synth_setter.networks.LearntProjection
+      d_model: ${model.vector_field.d_model}
+      num_params: ${model.num_params}
+      num_tokens: 128
+    num_layers: 8
+    d_model: 512
+    conditioning_dim: ${model.encoder.d_model}
+    num_heads: 8
+    d_ff: 512
+    projection_penalty: 0.01
+
+  optimizer:
+    _target_: torch.optim.Adam
+    _partial_: true
+    lr: 1e-4
+    weight_decay: 0.0
+  scheduler:
+    _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+    _partial_: true
+    T_max: ${trainer.max_steps}
+    eta_min: ${mul:${model.optimizer.lr},1e-2}
+
+  # Encoded width of the surge_simple parameter spec.
+  num_params: 92
+
+  # THE experiment switch. null = baseline; see configs/experiment/.
+  sketch_controls: null
+
+  # Classifier-free-guidance dropout. Without a sketch, only cfg_dropout_rate applies.
+  # With one, content and each sketch group drop independently, and
+  # all_conditioning_dropout_rate drops everything at once.
+  cfg_dropout_rate: 0.1
+  sketch_dropout_rate: 0.1
+  all_conditioning_dropout_rate: 0.1
+
+  # sampling
+  validation_sample_steps: 50
+  validation_cfg_strength: 2.0
+  validation_sketch_cfg_strength: ${model.validation_cfg_strength}
+  test_sample_steps: 200
+  test_cfg_strength: 2.0
+  test_sketch_cfg_strength: ${model.test_cfg_strength}
+
+  compile: true
+
+trainer:
+  _target_: lightning.pytorch.trainer.Trainer
+  default_root_dir: ${paths.output_dir}
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  gradient_clip_val: 0.5
+  # The cosine schedule reads T_max from max_steps.
+  min_steps: 2_000_000
+  max_steps: 2_000_000
+  log_every_n_steps: 100
+  check_val_every_n_epoch: null
+  # Validation draws its sampling noise from the global RNG, so this cadence is part of
+  # the training seed: changing it changes the noise training sees afterwards.
+  val_check_interval: 10_000
+  # The batch limit applies per rank.
+  limit_val_batches: 20
+  deterministic: false
+
+callbacks:
+  model_checkpoint:
+    _target_: synth_setter.utils.ValidationAlignedModelCheckpoint
+    dirpath: ${paths.output_dir}/checkpoints
+    filename: "epoch_{epoch:03d}"
+    monitor: val/param_mse
+    mode: min
+    save_last: true
+    save_top_k: 1
+    auto_insert_metric_name: false
+    every_n_train_steps: 10_000
+  lr_monitor:
+    _target_: lightning.pytorch.callbacks.LearningRateMonitor
+    logging_interval: step
+  model_summary:
+    _target_: lightning.pytorch.callbacks.RichModelSummary
+    max_depth: 2
+  rich_progress_bar:
+    _target_: lightning.pytorch.callbacks.RichProgressBar
+
+training:
+  # Render a handful of validation predictions with SurgePy after each validation and
+  # log audio similarity and sketch adherence. Renders are written under
+  # ${paths.output_dir}/val_audio_probe.
+  val_audio_probe: true
+  # Samples taken from the first val batch; each costs two renders.
+  val_audio_probe_samples: 5
+
+# SurgePy render settings used by the probe and by eval.
+render:
+  plugin_state_path: presets/surge-simple.fxp
+  synth_version: 1.3.master.f7b97c68
+  sample_rate: 44100
+  channels: 2
+  signal_duration_seconds: 4.0
+  velocity: 100
