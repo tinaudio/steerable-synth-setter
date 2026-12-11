@@ -180,3 +180,23 @@ def test_prediction_dataset_renders_later_and_resumes_where_it_stopped(
     assert render_prediction_table(tmp_path / "predictions.lance", audio, render) == 0
     (audio / "sample_1").rename(tmp_path / "moved-away")
     assert render_prediction_table(tmp_path / "predictions.lance", audio, render) == 1
+
+
+@pytest.mark.requires_surgepy
+def test_prediction_dataset_renders_each_row_once_across_workers(
+    dataset_root: Path, checkpoint: Path, tmp_path: Path
+) -> None:
+    predict(_request(dataset_root, checkpoint, tmp_path / "predictions.lance", limit=3))
+    render = RenderConfig(
+        sample_rate=44100,
+        channels=2,
+        velocity=100,
+        signal_duration_seconds=4.0,
+        param_spec="surge_simple",
+    )
+    audio = tmp_path / "audio"
+
+    rendered = render_prediction_table(tmp_path / "predictions.lance", audio, render, workers=2)
+
+    assert rendered == 3
+    assert sorted(path.name for path in audio.iterdir()) == ["sample_0", "sample_1", "sample_2"]

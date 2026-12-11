@@ -15,7 +15,7 @@ import math
 import numbers
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -489,6 +489,9 @@ class VSTFlowMatchingModule(LightningModule):
         test_sample_steps: int = 100,
         test_cfg_strength: float = 4.0,
         test_sketch_cfg_strength: float,
+        sample_dropped_groups: Sequence[str] = (),
+        sample_sketch_time: float = 1.0,
+        sample_content_dropped: bool = False,
         compile: bool = False,
     ) -> None:
         """Store the networks and hyperparameters.
@@ -512,8 +515,16 @@ class VSTFlowMatchingModule(LightningModule):
         :param test_sample_steps: Integration steps at test and prediction.
         :param test_cfg_strength: Content guidance scale at test and prediction.
         :param test_sketch_cfg_strength: Sketch guidance scale at test and prediction.
+        :param sample_dropped_groups: Sketch groups the conditional branch does not keep when
+            sampling, through the keep mask training drops them with.
+        :param sample_sketch_time: Joint-sketch field only: flow time of the whole sketch
+            when sampling, between the noise sketch (0) and the sketch (1), stamped as such.
+            At 0 the sketch branch is the unconditional one, so sketch guidance does nothing.
+        :param sample_content_dropped: Sample with the content conditioning dropped as
+            training drops it; the content branch then equals the sketch branch.
         :param compile: Compile the encoder and vector field at fit setup.
-        :raises ValueError: ``param_spec`` is not registered, or is not ``num_params`` wide.
+        :raises ValueError: ``param_spec`` is not registered, or is not ``num_params`` wide;
+            or a sampling group option names no group of the sketch, or does not fit the field.
         """
         super().__init__()
         spec = resolve_param_spec(param_spec)
@@ -551,6 +562,19 @@ class VSTFlowMatchingModule(LightningModule):
             if self._sketch_controls is not None
             else None
         )
+
+        self._sample_dropped_groups = tuple(sample_dropped_groups)
+        groups = self.sketch_tokens.layout.group_names if self.sketch_tokens is not None else ()
+        if set(self._sample_dropped_groups) - set(groups):
+            raise ValueError(
+                f"sample_dropped_groups {list(self._sample_dropped_groups)} are not all in {groups}"
+            )
+        if sample_sketch_time != 1.0 and not isinstance(vector_field, JointSketchDiT):
+            raise ValueError("sample_sketch_time needs a joint-sketch field")
+        if not 0.0 <= sample_sketch_time <= 1.0:
+            raise ValueError(f"sample_sketch_time must be in [0, 1], got {sample_sketch_time}")
+        self._sample_sketch_time = float(sample_sketch_time)
+        self._sample_content_dropped = sample_content_dropped
 
         self._param_spec = spec
         # Batch-size-weighted sums of the two per-parameter error vectors over the epoch.
@@ -684,7 +708,10 @@ class VSTFlowMatchingModule(LightningModule):
         batch: _SampleBatch,
         sketch_noise: Float[torch.Tensor, "rows channels frames"] | None = None,
     ) -> ControlTokenBranches | None:
-        """Build both control-token branches for sampling, every sketch group kept.
+        """Build both control-token branches for sampling.
+
+        Every sketch group is kept and clean unless ``sample_dropped_groups`` or
+        ``sample_sketch_time`` say otherwise.
 
         :param batch: Model batch.
         :param sketch_noise: Noise sketch of a joint-sketch field; see
@@ -697,14 +724,29 @@ class VSTFlowMatchingModule(LightningModule):
         controls = batch[SKETCH_CTRL_FIELD]
         if controls is None:
             raise ValueError("batch sketch_ctrl field must contain a tensor")
+        layout = self.sketch_tokens.layout
         keep = torch.ones(
-            controls.shape[0],
-            len(self.sketch_tokens.layout.group_names),
-            dtype=torch.bool,
-            device=controls.device,
+            controls.shape[0], len(layout.group_names), dtype=torch.bool, device=controls.device
         )
-        return control_token_branches(
-            self.vector_field, self.sketch_tokens, controls, keep, sketch_noise
+        for group in self._sample_dropped_groups:
+            keep[:, layout.group_names.index(group)] = False
+        if sketch_noise is None and isinstance(self.vector_field, JointSketchDiT):
+            sketch_noise = fixed_sketch_noise(self.sketch_tokens, controls.shape[2]).to(controls)
+        branches = control_token_branches(
+            self.vector_field, self.sketch_tokens, controls, keep, sketch_noise, joint_drop="noise"
+        )
+        time = self._sample_sketch_time
+        if time == 1.0:
+            return branches
+        assert sketch_noise is not None
+        state = time * controls + (1 - time) * sketch_noise
+        stamp = torch.full(
+            (controls.shape[0], 1), time, dtype=controls.dtype, device=controls.device
+        )
+        return ControlTokenBranches(
+            conditional=self.sketch_tokens(state, torch.ones_like(keep))
+            + self.vector_field.sketch_time_embed(stamp),
+            unconditional=branches.unconditional,
         )
 
     @jaxtyped(typechecker=beartype)
@@ -858,9 +900,13 @@ class VSTFlowMatchingModule(LightningModule):
         :param control_tokens: Both control-token branches, or ``None`` without a sketch.
         :returns: Sampled model-space parameters.
         """
+        conditioning = self.encoder(mel)
+        if self._sample_content_dropped:
+            dropped = torch.zeros(conditioning.shape[0], dtype=torch.bool, device=mel.device)
+            conditioning, _ = self.vector_field.apply_dropout(conditioning, keep_mask=dropped)
         guided_velocity = build_guided_velocity(
             self.vector_field,
-            self.encoder(mel),
+            conditioning,
             cfg_strength,
             sketch_cfg_strength=sketch_cfg_strength,
             control_tokens=control_tokens,

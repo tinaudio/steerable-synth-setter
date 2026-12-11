@@ -114,6 +114,11 @@ model:
   test_sample_steps: 200
   test_cfg_strength: 2.0
   test_sketch_cfg_strength: ${model.test_cfg_strength}
+  # Sampling only: sketch groups the conditional branch drops through the keep mask; the
+  # joint model's whole-sketch flow time (0: the noise sketch); content dropped as in training.
+  sample_dropped_groups: []
+  sample_sketch_time: 1.0
+  sample_content_dropped: false
   # rk4 | euler
   sample_method: rk4
 

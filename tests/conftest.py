@@ -4,7 +4,7 @@ import csv
 import importlib.util
 import os
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -14,6 +14,7 @@ from hydra.core.global_hydra import GlobalHydra
 from omegaconf import DictConfig
 
 from synth_setter.train import train
+from synth_setter.utils import close_loggers
 from tests.fixture import write_dataset
 
 PATHS = ("baseline", "sketch", "sketch_mel")
@@ -70,6 +71,17 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         for marker, reason in unavailable.items():
             if marker in item.keywords:
                 item.add_marker(pytest.mark.skip(reason=reason))
+
+
+@pytest.fixture(autouse=True)
+def _wandb_offline(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep W&B offline and finish each test's run, which a later ``WandbLogger`` would reuse.
+
+    :param monkeypatch: Pytest monkeypatch fixture. :yields: Control to the test.
+    """
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    yield
+    close_loggers()
 
 
 @pytest.fixture(scope="session")

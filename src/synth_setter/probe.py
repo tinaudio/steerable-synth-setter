@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -109,7 +110,11 @@ def scaled_timeout(
 
 
 def render_argv(
-    predictions: Path, audio_dir: Path, settings: RenderConfig, reference_dir: Path | None = None
+    predictions: Path,
+    audio_dir: Path,
+    settings: RenderConfig,
+    reference_dir: Path | None = None,
+    workers: int = 1,
 ) -> list[str]:
     """Build the command line that renders staged predictions in a child process.
 
@@ -118,6 +123,7 @@ def render_argv(
     :param audio_dir: Destination for the per-sample audio directories.
     :param settings: Render settings forwarded to the child.
     :param reference_dir: Directory of kept target renders the child reuses and adds to.
+    :param workers: Render processes in the child; 1 renders in the child itself.
     :returns: Argv list for :func:`subprocess.run`.
     """
     argv = [
@@ -128,21 +134,41 @@ def render_argv(
         str(audio_dir),
         "--config",
         settings.model_dump_json(),
+        "--workers",
+        str(workers),
     ]
     if reference_dir is not None:
         argv += ["--reference-dir", str(reference_dir)]
     return argv
 
 
-def audio_metrics_argv(audio_dir: Path, metrics_dir: Path, num_workers: int) -> list[str]:
+def single_thread_env() -> dict[str, str]:
+    """Return this process's environment with one OpenMP and BLAS thread per process.
+
+    For the metrics child, whose workers otherwise each start numpy's, scipy's and torch's
+    thread pools at one thread per core; set in the child's environment, so before they load.
+
+    :returns: Environment for :func:`subprocess.run`.
+    """
+    return {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+
+
+def audio_metrics_argv(
+    audio_dir: Path,
+    metrics_dir: Path,
+    num_workers: int,
+    pitch_zero_threshold: float | None = None,
+) -> list[str]:
     """Build the command line that scores rendered audio in a child process.
 
     :param audio_dir: Directory of per-sample ``pred.wav`` / ``target.wav`` pairs.
     :param metrics_dir: Destination for the metric CSVs.
     :param num_workers: Process-pool width of the metrics pass.
+    :param pitch_zero_threshold: Sketch voicing threshold; given, the pass also scores
+        sketch adherence.
     :returns: Argv list for :func:`subprocess.run`.
     """
-    return [
+    argv = [
         sys.executable,
         "-m",
         AUDIO_METRICS_MODULE,
@@ -151,6 +177,9 @@ def audio_metrics_argv(audio_dir: Path, metrics_dir: Path, num_workers: int) -> 
         "-w",
         str(num_workers),
     ]
+    if pitch_zero_threshold is not None:
+        argv += ["--pitch-zero-threshold", str(pitch_zero_threshold)]
+    return argv
 
 
 def probe_metric_keys(condition: str, name: str, *, sketch_aware: bool) -> tuple[str, ...]:
@@ -170,17 +199,26 @@ def probe_metric_keys(condition: str, name: str, *, sketch_aware: bool) -> tuple
     return (flat, f"val_audio/{_CONDITION_NAMESPACES[condition]}/{measure}")
 
 
-def _run_captured(argv: list[str], stage: str, timeout: float) -> None:  # noqa: DOC502
+def _run_captured(  # noqa: DOC502
+    argv: list[str], stage: str, timeout: float, env: dict[str, str] | None = None
+) -> None:
     """Run one probe stage; a failure carries the child's stderr.
 
     :param argv: Stage command line.
     :param stage: Label naming the stage (``render`` / ``metrics`` / ``sketch``).
     :param timeout: Stage budget in seconds.
+    :param env: Child environment; ``None`` inherits this process's.
     :raises subprocess.CalledProcessError: on a non-zero stage exit.
     :raises subprocess.TimeoutExpired: when the stage exceeds ``timeout``.
     """
     result = subprocess.run(  # noqa: S603
-        argv, check=True, stderr=subprocess.PIPE, text=True, errors="replace", timeout=timeout
+        argv,
+        check=True,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        env=env,
     )
     if result.stderr:
         log.debug(
@@ -294,6 +332,7 @@ def _render_and_score(  # noqa: DOC502 — raised by the subprocess.run calls
                 overhead_seconds=METRICS_TIMEOUT_OVERHEAD_SECONDS,
                 per_sample_seconds=METRICS_TIMEOUT_PER_SAMPLE_SECONDS,
             ),
+            env=single_thread_env(),
         )
         scored = load_aggregated_metrics(metrics_dir / AGGREGATED_METRICS_FILENAME)
         if sketch is not None:

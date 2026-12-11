@@ -135,3 +135,26 @@ def test_predict_mode_renders_and_scores_audio(
         "audio/rms_mean",
     } <= audio.keys()
     assert all(math.isfinite(value) for value in audio.values())
+
+
+@pytest.mark.requires_surgepy
+def test_predict_mode_renders_every_sample_with_a_worker_pool(
+    trained_runs: dict[str, Path], dataset_root: Path, tmp_path: Path
+) -> None:
+    cfg = _eval_cfg(
+        "sketch_mel",
+        trained_runs["sketch_mel"],
+        dataset_root,
+        tmp_path,
+        "mode=predict",
+        "evaluation.render_vst=true",
+        "evaluation.render_workers=2",
+    )
+
+    evaluate(cfg)
+
+    samples = sorted((tmp_path / "audio").glob("sample_*"))
+    assert len(samples) == 8
+    assert all(
+        (sample / name).is_file() for sample in samples for name in ("pred.wav", "target.wav")
+    )

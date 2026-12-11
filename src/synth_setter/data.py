@@ -64,6 +64,10 @@ log = logging.getLogger(__name__)
 _SEED_BOUND = torch.iinfo(torch.int64).max
 _LIVE_TRAIN_RECORD = "live_train_epochs.jsonl"
 _SHARD_SUFFIX = ".lance"
+# Columns of the control row, beside the reference row's own.
+CONTROL_PREFIX = "control."
+REFERENCE_SKETCH_FIELD = "reference_sketch_ctrl"
+CONTROL_PARAMS_FIELD = "control_params"
 
 type ModelBatch = dict[str, torch.Tensor | None]
 
@@ -114,16 +118,24 @@ class LanceMapDataset(SafeLanceDataset):
     """Map-style Lance dataset yielding dict-of-tensor batches with schema shapes and dtypes."""
 
     def __init__(
-        self, uri: str | Path, *, columns: Sequence[str], version: int | None = None
+        self,
+        uri: str | Path,
+        *,
+        columns: Sequence[str],
+        version: int | None = None,
+        control_rows: np.ndarray | None = None,
     ) -> None:
         """Store what to read; the dataset opens on first access.
 
         :param uri: Dataset directory.
         :param columns: Columns to read.
         :param version: Dataset version to read; ``None`` reads the latest.
+        :param control_rows: Row whose columns each row also carries, under
+            :data:`CONTROL_PREFIX`; ``None`` reads each row alone.
         """
         super().__init__(str(uri), dataset_options={} if version is None else {"version": version})
         self._columns = list(columns)
+        self._control_rows = control_rows
         self._opening_pid: int | None = None
 
     def __getitems__(self, indices: Sequence[int]) -> dict[str, torch.Tensor]:
@@ -141,6 +153,11 @@ class LanceMapDataset(SafeLanceDataset):
         tensors: dict[str, torch.Tensor] = {}
         for name in table.column_names:
             _expand_column(table[name], name, tensors)
+        if self._control_rows is not None:
+            columns = [name for name in self._columns if name != "audio"]
+            control = self._ds.take(self._control_rows[list(indices)].tolist(), columns=columns)
+            for name in control.column_names:
+                _expand_column(control[name], f"{CONTROL_PREFIX}{name}", tensors)
         return tensors
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
@@ -150,6 +167,22 @@ class LanceMapDataset(SafeLanceDataset):
         :returns: One ``(*inner_shape,)`` tensor per column.
         """
         return {name: rows[0] for name, rows in self.__getitems__([idx]).items()}
+
+
+def control_rows(num_rows: int, seed: int) -> np.ndarray:
+    """Pair every row with another by a seeded single-cycle permutation.
+
+    :param num_rows: Rows in the split.
+    :param seed: Permutation seed.
+    :returns: ``rows[i]``, the control row of row ``i``; never ``i``.
+    :raises ValueError: Fewer than two rows.
+    """
+    if num_rows < 2:
+        raise ValueError(f"pairing needs at least two rows, got {num_rows}")
+    order = np.random.default_rng(seed).permutation(num_rows)
+    rows = np.empty(num_rows, dtype=np.int64)
+    rows[order] = np.roll(order, -1)
+    return rows
 
 
 def load_dataset_statistics(dataset_root: str | Path) -> tuple[np.ndarray, np.ndarray]:
@@ -386,14 +419,13 @@ class PrepareBatchCollate:
         ]
         return np.concatenate(groups, axis=1)
 
-    def __call__(self, batch: object) -> ModelBatch:
-        """Convert stored Lance columns to a model batch.
+    def _prepare(self, raw: dict[str, np.ndarray], generator: torch.Generator) -> ModelBatch:
+        """Stack the sketch and prepare one set of rows.
 
-        :param batch: Column dict from :class:`LanceMapDataset`.
+        :param raw: Stored columns of the rows.
+        :param generator: RNG for the noise draw.
         :returns: Model batch.
         """
-        columns = cast(dict[str, torch.Tensor], batch)
-        raw = {name: tensor.numpy() for name, tensor in columns.items()}
         if self.sketch_column is not None:
             raw[SKETCH_CTRL_FIELD] = self._stack_sketch(raw)
         return prepare_batch(
@@ -401,9 +433,34 @@ class PrepareBatchCollate:
             mean=self.mean,
             std=self.std,
             ot=self.ot,
-            generator=self._live_generator(),
+            generator=generator,
             sketch_pitch_zero_threshold=self.sketch_pitch_zero_threshold,
         )
+
+    def __call__(self, batch: object) -> ModelBatch:
+        """Convert stored Lance columns to a model batch.
+
+        With control rows the sketch is the control's and the row's own moves to
+        :data:`REFERENCE_SKETCH_FIELD`.
+
+        :param batch: Column dict from :class:`LanceMapDataset`.
+        :returns: Model batch.
+        """
+        columns = cast(dict[str, torch.Tensor], batch)
+        raw = {name: tensor.numpy() for name, tensor in columns.items()}
+        control = {
+            name.removeprefix(CONTROL_PREFIX): raw.pop(name)
+            for name in list(raw)
+            if name.startswith(CONTROL_PREFIX)
+        }
+        prepared = self._prepare(raw, self._live_generator())
+        if control:
+            # Own generator: the control's noise is unused and must not move the row noise.
+            control_batch = self._prepare(control, torch.Generator().manual_seed(0))
+            prepared[REFERENCE_SKETCH_FIELD] = prepared[SKETCH_CTRL_FIELD]
+            prepared[SKETCH_CTRL_FIELD] = control_batch[SKETCH_CTRL_FIELD]
+            prepared[CONTROL_PARAMS_FIELD] = control_batch["params"]
+        return prepared
 
 
 def _fixed_shape(field: pa.Field) -> tuple[int, ...]:
@@ -523,6 +580,7 @@ class LanceVSTDataModule(LightningDataModule):
         prefetch_factor: int | None = None,
         live_train: bool = False,
         live_train_min_rows: int = 200_000,
+        control_seed: int | None = None,
     ) -> None:
         """Store loader configuration; nothing is opened until :meth:`setup`.
 
@@ -540,6 +598,9 @@ class LanceVSTDataModule(LightningDataModule):
             :meth:`train_dataloader` call. Needs
             ``trainer.reload_dataloaders_every_n_epochs=1``.
         :param live_train_min_rows: Fewest train rows a live epoch may start on.
+        :param control_seed: Test and prediction rows take their sketch from another row
+            of the split, paired by :func:`control_rows` with this seed; ``None`` keeps
+            each row's own.
         :raises ValueError: ``live_train`` with ``persistent_workers``, whose workers keep
             the version they first opened.
         """
@@ -557,6 +618,7 @@ class LanceVSTDataModule(LightningDataModule):
         self.pin_memory = pin_memory
         self.persistent_workers = persistent_workers
         self.prefetch_factor = prefetch_factor
+        self.control_seed = control_seed
         self._datasets: dict[str, LanceMapDataset] = {}
         self._collates: dict[str, PrepareBatchCollate] = {}
         self._setup_stage: str | None = None
@@ -586,7 +648,7 @@ class LanceVSTDataModule(LightningDataModule):
             "train": self.dataset_root / f"train{_SHARD_SUFFIX}",
             "val": self.dataset_root / f"val{_SHARD_SUFFIX}",
             "test": self.dataset_root / f"test{_SHARD_SUFFIX}",
-            # Prediction reads the test split, plus its audio.
+            # Prediction reads the test split.
             "predict": self.dataset_root / f"test{_SHARD_SUFFIX}",
         }
         mean, std = load_dataset_statistics(self.dataset_root)
@@ -594,8 +656,14 @@ class LanceVSTDataModule(LightningDataModule):
         for name in split_names:
             if self.sketch_controls is not None:
                 _validate_sketch_column(paths[name], self.sketch_controls)
+            stored = lance.dataset(str(paths[name]))
+            pairs = None
+            if self.control_seed is not None and name in ("test", "predict"):
+                pairs = control_rows(stored.count_rows(), self.control_seed)
+            # Prediction reads audio where the split stores it; renders need parameters only.
+            read_audio = name == "predict" and "audio" in stored.schema.names
             self._datasets[name] = LanceMapDataset(
-                paths[name], columns=self._columns(read_audio=name == "predict")
+                paths[name], columns=self._columns(read_audio=read_audio), control_rows=pairs
             )
             # OT reorders rows within a batch, so it is confined to training.
             self._collates[name] = PrepareBatchCollate(

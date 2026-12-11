@@ -4,7 +4,7 @@
 
 defaults:
   - train
-  - override logger: null # or `logger=csv`, `logger=wandb`
+  - override logger: wandb # or `logger=csv`, `logger=null`
   - _self_
 
 task_name: eval
@@ -16,10 +16,17 @@ ckpt_path: ???
 # null: sampling noise differs between evaluations. Set an integer to repeat one.
 seed: null
 
+datamodule:
+  # Seed pairing every test and predict row with another row whose sketch it takes, so
+  # the mel and the sketch come from two sounds; null keeps each row's own sketch.
+  control_seed: null
+
 # Predict-mode post-processing.
 evaluation:
   # Render each prediction and its target into ${paths.output_dir}/audio/.
   render_vst: false
+  # Render processes; each builds its own renderer.
+  render_workers: 1
   # Score the rendered pairs into ${paths.output_dir}/metrics/.
   compute_metrics: false
   # Process-pool width of the metrics pass.

@@ -27,8 +27,10 @@ from synth_setter.probe import (
     audio_metrics_argv,
     render_argv,
     scaled_timeout,
+    single_thread_env,
 )
 from synth_setter.render import RenderConfig
+from synth_setter.sketch import resolve_sketch_controls
 from synth_setter.utils import (
     close_loggers,
     instantiate_callbacks,
@@ -49,6 +51,8 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
     cfg: DictConfig, loggers: list[Logger]
 ) -> dict[str, float]:
     """Render the written predictions, compute audio metrics, and return their aggregates.
+
+    A sketch model's metrics include each render's adherence to the sketch it was given.
 
     Both stages run as child processes, away from this process's initialised accelerator.
 
@@ -72,7 +76,12 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
                 f"evaluation.render_vst=true expects predictions at {predictions_dir}; "
                 "configure callbacks.prediction_writer so trainer.predict writes them."
             )
-        args = render_argv(predictions_dir, audio_dir, RenderConfig.from_cfg(cfg.render))
+        args = render_argv(
+            predictions_dir,
+            audio_dir,
+            RenderConfig.from_cfg(cfg.render),
+            workers=cfg.evaluation.render_workers,
+        )
         # Upper bound: each pred file holds at most one batch.
         n_render_samples = (
             sum(1 for path in predictions_dir.glob("pred-*.pt") if path.is_file())
@@ -97,7 +106,13 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
             "enable evaluation.render_vst or point paths.output_dir at a directory "
             "containing an `audio/` subdirectory."
         )
-    args = audio_metrics_argv(audio_dir, metrics_dir, cfg.evaluation.num_workers)
+    sketch = resolve_sketch_controls(cfg.model.get("sketch_controls"))
+    args = audio_metrics_argv(
+        audio_dir,
+        metrics_dir,
+        cfg.evaluation.num_workers,
+        sketch.pitch_zero_threshold if sketch is not None else None,
+    )
     # Upper bound: the metrics pass skips subdirs lacking both wavs.
     n_metric_samples = sum(1 for path in audio_dir.glob("*") if path.is_dir())
     log.info(f"Computing audio metrics: {args}")
@@ -110,6 +125,7 @@ def _run_predict_postprocessing(  # noqa: DOC502 — raised by the subprocess.ru
             overhead_seconds=METRICS_TIMEOUT_OVERHEAD_SECONDS,
             per_sample_seconds=METRICS_TIMEOUT_PER_SAMPLE_SECONDS,
         ),
+        env=single_thread_env(),
     )
     audio_metrics = {
         f"audio/{name}": value

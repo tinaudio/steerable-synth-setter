@@ -19,7 +19,14 @@ standard deviation per metric). The metrics are:
 5. MLDR: multi-scale loudness dynamic range (DiffVox, arXiv:2504.14735 eq. 14-15).
 6. Stereo only: MLDR after an energy-preserving mid/side transform.
 
-Usage: ``python -m synth_setter.audio_metrics audio/ metrics/ -w 2``
+Every pair also gets ``silent`` (1 when the prediction's peak is under
+:data:`SILENT_PEAK`). Given a voicing threshold, a sample directory holding ``sketch.npy`` (the sketch the
+prediction was conditioned on) or ``reference_sketch.npy`` also gets the prediction's sketch adherence to
+it from :mod:`synth_setter.sketch_adherence`, prefixed ``""`` or ``reference_``, with the
+target's voiced frame count ``sketch_pitch_voiced_frames`` to pool pitch accuracy over.
+
+Usage: ``OMP_NUM_THREADS=1 python -m synth_setter.audio_metrics audio/ metrics/ -w 2`` (one
+thread per worker; the eval and the probe set it).
 """
 
 import argparse
@@ -37,14 +44,23 @@ import librosa
 import numpy as np
 import pandas as pd
 import soundfile as sf
+import torch
 from dtw import dtw
 from scipy.signal import lfilter
+
+from synth_setter.pitch_metrics import strongest_pitch_bins
+from synth_setter.sketch import SKETCH_PITCH_SLICE
+from synth_setter.sketch_adherence import sketch_adherence_metrics, stored_grid_controls
 
 log = logging.getLogger(__name__)
 
 # Column headers of the aggregated-metrics CSV.
 AGGREGATED_METRICS_STATS: tuple[str, ...] = ("mean", "std")
 METRICS_FILENAME = "metrics.csv"
+# A prediction peaking under this is counted silent.
+SILENT_PEAK = 1e-3
+# Sketch file in a sample directory and the prefix of its adherence columns.
+_ADHERENCE_SKETCHES = (("sketch.npy", ""), ("reference_sketch.npy", "reference_"))
 AGGREGATED_METRICS_FILENAME = "aggregated_metrics.csv"
 
 # 16-bit PCM decodes with 32767 as 1.0; every metric is defined on that scale.
@@ -494,11 +510,47 @@ def compute_mldr_mid_side(
     return compute_mldr(target_mid_side, pred_mid_side, sample_rate)
 
 
-def compute_metrics_on_dir(sample_dir: Path) -> dict[str, float]:
+def sketch_adherence_on_dir(sample_dir: Path, pitch_zero_threshold: float) -> dict[str, float]:
+    """Score ``pred.wav``'s sketch adherence to each sketch file in ``sample_dir``.
+
+    :param sample_dir: Directory containing ``pred.wav`` and the sketch files.
+    :param pitch_zero_threshold: Activation deciding whether a sketch frame is voiced.
+    :returns: Adherence metrics per sketch file, prefixed; empty without one.
+    """
+    targets = {
+        prefix: torch.from_numpy(np.load(sample_dir / name))[None]
+        for name, prefix in _ADHERENCE_SKETCHES
+        if (sample_dir / name).is_file()
+    }
+    if not targets:
+        return {}
+    audio, sample_rate = sf.read(sample_dir / "pred.wav", dtype="float32", always_2d=True)
+    controls = stored_grid_controls(
+        torch.from_numpy(audio.T.copy())[None],
+        sample_rate=int(sample_rate),
+        num_frames=next(iter(targets.values())).shape[-1],
+        device="cpu",
+    )
+    metrics: dict[str, float] = {}
+    for prefix, target in targets.items():
+        scores = sketch_adherence_metrics(
+            controls, target, pitch_zero_threshold=pitch_zero_threshold
+        )
+        _, voiced = strongest_pitch_bins(target[:, SKETCH_PITCH_SLICE], pitch_zero_threshold)
+        scores["sketch_pitch_voiced_frames"] = float(voiced.sum())
+        metrics.update({f"{prefix}{name}": value for name, value in scores.items()})
+    return metrics
+
+
+def compute_metrics_on_dir(
+    sample_dir: Path, pitch_zero_threshold: float | None = None
+) -> dict[str, float]:
     """Load one target/prediction pair and return its audio metrics.
 
     :param sample_dir: Directory containing ``target.wav`` and ``pred.wav``.
-    :returns: Metric scores, including ``mldr_mid_side`` only for stereo pairs.
+    :param pitch_zero_threshold: Sketch voicing threshold; ``None`` skips sketch adherence.
+    :returns: Metric scores, including ``mldr_mid_side`` only for stereo pairs, and the
+        sketch adherence to each sketch file the directory holds.
     :raises ValueError: The target and predicted WAV files have different sample rates.
     """
     target, target_sample_rate = read_wav(sample_dir / "target.wav")
@@ -515,20 +567,28 @@ def compute_metrics_on_dir(sample_dir: Path) -> dict[str, float]:
     }
     if target.shape[0] == 2 and pred.shape[0] == 2:
         metrics["mldr_mid_side"] = compute_mldr_mid_side(target, pred, target_sample_rate)
+    metrics["silent"] = float(np.abs(pred).max() < SILENT_PEAK)
+    if pitch_zero_threshold is not None:
+        metrics.update(sketch_adherence_on_dir(sample_dir, pitch_zero_threshold))
     return metrics
 
 
-def compute_metrics(sample_dirs: list[Path], output_dir: Path) -> Path:
+def compute_metrics(
+    sample_dirs: list[Path], output_dir: Path, pitch_zero_threshold: float | None = None
+) -> Path:
     """Score each dir in ``sample_dirs`` and write a per-sample CSV to ``output_dir``.
 
     :param sample_dirs: Sample dirs to score (each must contain ``target.wav`` + ``pred.wav``).
     :param output_dir: Directory for the per-worker ``metrics-<pid>.csv`` output file.
+    :param pitch_zero_threshold: Sketch voicing threshold; see :func:`compute_metrics_on_dir`.
     :returns: Path to the written CSV file.
     """
+    # One thread per worker: the pool is the parallelism.
+    torch.set_num_threads(1)
     idxs = []
     rows = []
     for sample_dir in sample_dirs:
-        rows.append(compute_metrics_on_dir(sample_dir))
+        rows.append(compute_metrics_on_dir(sample_dir, pitch_zero_threshold))
         idxs.append(sample_dir.name.rsplit("_", 1)[-1])
 
     pid = multiprocessing.current_process().pid
@@ -539,7 +599,12 @@ def compute_metrics(sample_dirs: list[Path], output_dir: Path) -> Path:
     return metric_file
 
 
-def _per_sample_metrics(sample_dirs: list[Path], work_dir: Path, num_workers: int) -> pd.DataFrame:
+def _per_sample_metrics(
+    sample_dirs: list[Path],
+    work_dir: Path,
+    num_workers: int,
+    pitch_zero_threshold: float | None = None,
+) -> pd.DataFrame:
     """Run the parallel per-sample metrics pass and return the concatenated frame.
 
     The frame is read back from the per-worker CSVs, so its values are CSV-rounded.
@@ -547,6 +612,7 @@ def _per_sample_metrics(sample_dirs: list[Path], work_dir: Path, num_workers: in
     :param sample_dirs: Sample dirs to score (each must contain ``target.wav`` + ``pred.wav``).
     :param work_dir: Directory for per-worker ``metrics-<pid>.csv`` files.
     :param num_workers: Process-pool width, capped at ``len(sample_dirs)``.
+    :param pitch_zero_threshold: Sketch voicing threshold; see :func:`compute_metrics_on_dir`.
     :returns: Concatenated per-sample metrics frame.
     """
     effective_workers = min(num_workers, len(sample_dirs)) if sample_dirs else 1
@@ -561,7 +627,10 @@ def _per_sample_metrics(sample_dirs: list[Path], work_dir: Path, num_workers: in
     ]
     metric_dfs = []
     with ProcessPoolExecutor(max_workers=effective_workers) as executor:
-        futures = [executor.submit(compute_metrics, sublist, work_dir) for sublist in sublists]
+        futures = [
+            executor.submit(compute_metrics, sublist, work_dir, pitch_zero_threshold)
+            for sublist in sublists
+        ]
         for future in as_completed(futures):
             metric_df = pd.read_csv(future.result())
             metric_df.set_index(metric_df.columns[0], inplace=True)
@@ -571,13 +640,19 @@ def _per_sample_metrics(sample_dirs: list[Path], work_dir: Path, num_workers: in
     return pd.concat(metric_dfs)
 
 
-def compute_audio_metrics(audio_dir: Path, output_dir: Path, num_workers: int) -> None:
+def compute_audio_metrics(
+    audio_dir: Path,
+    output_dir: Path,
+    num_workers: int,
+    pitch_zero_threshold: float | None = None,
+) -> None:
     """Score rendered audio under ``audio_dir`` and write the metric CSVs to ``output_dir``.
 
     :param audio_dir: Root containing per-sample subdirectories (each must have
         ``pred.wav`` and ``target.wav``).
     :param output_dir: Destination for ``metrics.csv`` and ``aggregated_metrics.csv``.
     :param num_workers: Number of parallel worker processes.
+    :param pitch_zero_threshold: Sketch voicing threshold; see :func:`compute_metrics_on_dir`.
     :raises ValueError: No valid sample dirs are found, or the input and output
         directories overlap.
     """
@@ -601,7 +676,7 @@ def compute_audio_metrics(audio_dir: Path, output_dir: Path, num_workers: int) -
             f"No valid sample dirs with pred.wav and target.wav found under {audio_dir}."
         )
 
-    df = _per_sample_metrics(sample_dirs, output_dir, num_workers)
+    df = _per_sample_metrics(sample_dirs, output_dir, num_workers, pitch_zero_threshold)
     df.to_csv(output_dir / METRICS_FILENAME)
 
     columnwise_means = df.mean(axis=0)
@@ -664,9 +739,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("audio_dir", type=Path)
     parser.add_argument("output_dir", type=Path, nargs="?", default=Path("metrics"))
     parser.add_argument("--num_workers", "-w", type=_positive_int, default=8)
+    parser.add_argument(
+        "--pitch-zero-threshold",
+        type=float,
+        help="Sketch voicing threshold; scores adherence to the sketch files when given.",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    compute_audio_metrics(args.audio_dir, args.output_dir, args.num_workers)
+    compute_audio_metrics(
+        args.audio_dir, args.output_dir, args.num_workers, args.pitch_zero_threshold
+    )
 
 
 if __name__ == "__main__":

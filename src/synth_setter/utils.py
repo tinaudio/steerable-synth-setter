@@ -20,6 +20,8 @@ from lightning.pytorch.utilities.types import STEP_OUTPUT
 from lightning_utilities.core.rank_zero import rank_zero_only
 from omegaconf import DictConfig, OmegaConf
 
+from synth_setter.data import CONTROL_PARAMS_FIELD, REFERENCE_SKETCH_FIELD
+from synth_setter.sketch import SKETCH_CTRL_FIELD
 from synth_setter.synths import resolve_param_spec
 
 log = logging.getLogger(__name__)
@@ -280,7 +282,11 @@ class PredictionWriter(BasePredictionWriter):
         batch_idx: int,
         dataloader_idx: int,
     ) -> None:
-        """Write ``pred-N.pt``, ``target-audio-N.pt`` and ``target-params-N.pt``.
+        """Write ``pred-N.pt``, ``target-params-N.pt`` and, given audio, ``target-audio-N.pt``.
+
+        A batch with a sketch also gets ``sketch-N.pt``, the sketch it was conditioned on; one
+        whose sketch came from control rows also gets ``reference-sketch-N.pt`` and
+        ``control-params-N.pt``.
 
         :param trainer: Ignored Lightning hook argument.
         :param pl_module: Ignored Lightning hook argument.
@@ -293,9 +299,14 @@ class PredictionWriter(BasePredictionWriter):
         prediction_tensor, persisted_batch = prediction
         for name, tensor in (
             ("pred", prediction_tensor),
-            ("target-audio", persisted_batch["audio"]),
+            ("target-audio", persisted_batch.get("audio")),
             ("target-params", persisted_batch["params"]),
+            ("sketch", persisted_batch.get(SKETCH_CTRL_FIELD)),
+            ("reference-sketch", persisted_batch.get(REFERENCE_SKETCH_FIELD)),
+            ("control-params", persisted_batch.get(CONTROL_PARAMS_FIELD)),
         ):
+            if tensor is None:
+                continue
             torch.save(
                 plain_cpu_tensor(tensor), os.path.join(self.output_dir, f"{name}-{batch_idx}.pt")
             )

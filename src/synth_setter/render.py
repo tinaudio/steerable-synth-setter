@@ -6,7 +6,7 @@ import hashlib
 import math
 import os
 import shutil
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -832,41 +832,129 @@ def _render_pair(
     )
 
 
-def render_prediction_dir(pred_dir: Path, output_dir: Path, config: RenderConfig) -> None:
+_RenderRow = tuple[np.ndarray, np.ndarray, Path]
+# Staged sketch batch prefix and the per-sample file the metrics pass scores adherence to.
+_STAGED_SKETCHES = (("sketch", "sketch.npy"), ("reference-sketch", "reference_sketch.npy"))
+
+
+def _render_rows(
+    rows: Sequence[_RenderRow], config: RenderConfig, reference_dir: Path | None = None
+) -> None:
+    """Render each ``(prediction, target, sample_dir)`` row with one renderer.
+
+    A row is written to ``<sample_dir>.partial`` and then renamed over ``sample_dir``, so an
+    interrupted row never leaves a ``sample_dir`` behind.
+
+    :param rows: Raw predicted parameters, target parameters and destination per row.
+    :param config: Render settings.
+    :param reference_dir: Directory of kept target renders to reuse and add to; ``None``
+        renders every target.
+    """
+    renderer = make_renderer(config)
+    for raw, target, sample_dir in rows:
+        partial = sample_dir.with_name(f"{sample_dir.name}.partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        _render_pair(renderer, raw, target, partial, config, reference_dir)
+        shutil.rmtree(sample_dir, ignore_errors=True)
+        partial.rename(sample_dir)
+
+
+def _render_rows_in_pool(
+    rows: Sequence[_RenderRow],
+    config: RenderConfig,
+    workers: int,
+    reference_dir: Path | None = None,
+) -> None:
+    """Render ``rows`` in up to ``workers`` processes, each with its own renderer.
+
+    ``workers <= 1`` renders in this process.
+
+    :param rows: Raw predicted parameters, target parameters and destination per row.
+    :param config: Render settings.
+    :param workers: Process-pool width, capped at ``len(rows)``.
+    :param reference_dir: Directory of kept target renders to reuse and add to; ``None``
+        renders every target.
+    """
+    if not rows:
+        return
+    if workers <= 1:
+        _render_rows(rows, config, reference_dir)
+        return
+    # Lazy imports: the serial path needs neither.
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    width = min(workers, len(rows))
+    # spawn: the caller may hold torch or CUDA state a forked child must not inherit.
+    with ProcessPoolExecutor(
+        max_workers=width, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        futures = [
+            pool.submit(_render_rows, rows[i::width], config, reference_dir) for i in range(width)
+        ]
+        for future in futures:
+            future.result()
+
+
+def render_prediction_dir(
+    pred_dir: Path, output_dir: Path, config: RenderConfig, workers: int = 1
+) -> None:
     """Render every staged prediction row and its target to ``sample_<i>`` directories.
+
+    Staged sketches are copied beside each render as ``sketch.npy`` and
+    ``reference_sketch.npy``.
 
     :param pred_dir: Directory of ``pred-<n>.pt`` and ``target-params-<n>.pt`` batches.
     :param output_dir: Destination for the per-sample directories.
     :param config: Render settings.
+    :param workers: Render processes; 1 renders in this process.
     """
     # Lazy import: rendering itself does not need it.
     import torch
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    renderer = make_renderer(config)
 
-    # Glob order defines the sample numbering.
-    pred_files = [path for path in pred_dir.glob("pred-*.pt") if path.is_file()]
-    current_offset = 0
+    # Batch order defines the sample numbering, so sample_<i> is prediction row i.
+    pred_files = sorted(
+        (path for path in pred_dir.glob("pred-*.pt") if path.is_file()),
+        key=lambda path: int(path.stem.split("-")[1]),
+    )
+    rows: list[_RenderRow] = []
+    sketches: list[tuple[Path, np.ndarray]] = []
     for pred_file in pred_files:
         batch_index = int(pred_file.stem.split("-")[1])
         pred_params = torch.load(pred_file, map_location="cpu")
         target_params = torch.load(
             pred_dir / f"target-params-{batch_index}.pt", map_location="cpu"
         )
-        for row in range(pred_params.shape[0]):
-            _render_pair(
-                renderer,
+        offset = len(rows)
+        for staged, name in _STAGED_SKETCHES:
+            path = pred_dir / f"{staged}-{batch_index}.pt"
+            if path.is_file():
+                sketches.extend(
+                    (output_dir / f"sample_{offset + row}" / name, sketch.float().numpy())
+                    for row, sketch in enumerate(torch.load(path, map_location="cpu"))
+                )
+        rows.extend(
+            (
                 pred_params[row].float().numpy(),
                 target_params[row].float().numpy(),
-                output_dir / f"sample_{current_offset + row}",
-                config,
+                output_dir / f"sample_{offset + row}",
             )
-        current_offset += pred_params.shape[0]
+            for row in range(pred_params.shape[0])
+        )
+    _render_rows_in_pool(rows, config, workers)
+    # After rendering, which replaces each sample directory whole.
+    for path, sketch in sketches:
+        np.save(path, sketch)
 
 
 def render_prediction_table(
-    table: Path, output_dir: Path, config: RenderConfig, reference_dir: Path | None = None
+    table: Path,
+    output_dir: Path,
+    config: RenderConfig,
+    reference_dir: Path | None = None,
+    workers: int = 1,
 ) -> int:
     """Render a prediction dataset to ``sample_<source_row>`` directories, resumably.
 
@@ -878,6 +966,7 @@ def render_prediction_table(
     :param config: Render settings.
     :param reference_dir: Directory of kept target renders to reuse and add to; ``None``
         renders every target.
+    :param workers: Render processes; 1 renders in this process.
     :returns: Number of rows rendered by this call.
     """
     # Lazy import: rendering from tensor files does not need it.
@@ -890,32 +979,22 @@ def render_prediction_table(
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    rows = (
+    columns = (
         lance.dataset(str(table))
         .to_table(columns=[SOURCE_ROW_FIELD, PRED_PARAMS_RAW_FIELD, TARGET_PARAMS_FIELD])
         .to_pydict()
     )
-    renderer: Renderer | None = None
-    rendered = 0
-    for source_row, raw, target in zip(*rows.values(), strict=True):
-        sample_dir = output_dir / f"sample_{source_row}"
-        if sample_dir.is_dir():
-            continue
-        # Built on first use: a fully rendered directory needs no engine.
-        renderer = renderer or make_renderer(config)
-        partial = output_dir / f"sample_{source_row}.partial"
-        shutil.rmtree(partial, ignore_errors=True)
-        _render_pair(
-            renderer,
+    rows: list[_RenderRow] = [
+        (
             np.asarray(raw, dtype=np.float32),
             np.asarray(target, dtype=np.float32),
-            partial,
-            config,
-            reference_dir,
+            output_dir / f"sample_{source_row}",
         )
-        partial.rename(sample_dir)
-        rendered += 1
-    return rendered
+        for source_row, raw, target in zip(*columns.values(), strict=True)
+        if not (output_dir / f"sample_{source_row}").is_dir()
+    ]
+    _render_rows_in_pool(rows, config, workers, reference_dir)
+    return len(rows)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -941,12 +1020,17 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         help="Keep each target's render here and reuse it; datasets only.",
     )
+    parser.add_argument(
+        "--workers", type=int, default=1, help="Render processes; 1 renders in this process."
+    )
     args = parser.parse_args(argv)
     config = RenderConfig.model_validate_json(args.config)
     if args.pred_dir.suffix == ".lance":
-        render_prediction_table(args.pred_dir, args.output_dir, config, args.reference_dir)
+        render_prediction_table(
+            args.pred_dir, args.output_dir, config, args.reference_dir, args.workers
+        )
     else:
-        render_prediction_dir(args.pred_dir, args.output_dir, config)
+        render_prediction_dir(args.pred_dir, args.output_dir, config, args.workers)
 
 
 if __name__ == "__main__":

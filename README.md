@@ -193,10 +193,41 @@ synth-setter-eval experiment=sketch_mel ckpt_path=/path/to/last.ckpt \
 Pass the same `experiment=` the checkpoint was trained with. Metrics go to
 `<run dir>/metrics/metrics.json`; predict mode also writes `predictions/` and, when
 rendering, `audio/`. Evaluation is unseeded unless you pass `seed=<int>`.
+Evaluation logs to W&B (needs `WANDB_API_KEY`); `logger=csv` or `logger=null` opts out.
 `model.sample_method=euler` samples with Euler instead of RK4.
 
 Renders start from the synth's own base state; `render.plugin_state_path` names another,
 relative to the working directory.
+
+### Steering
+
+`datamodule.control_seed=<int>` gives every test row the sketch of another test row, paired
+by a seeded permutation that never pairs a row with itself: the mel (the reference) and the
+sketch (the control) then come from two sounds. With a sketch model, predict mode's metrics
+pass also scores each render's sketch adherence (`sketch_pitch_rpa_50c`,
+`sketch_loudness_l1`, `sketch_centroid_l1`, ...) against the sketch it was given and, with
+pairing, against the reference's own (`reference_sketch_*`), beside the audio metrics
+against the reference and a `silent` flag (peak under 0.001). `model.test_sketch_cfg_strength`
+is the steering strength. Three sampling options vary what the model hears:
+`model.sample_dropped_groups=[mel]` drops a sketch group through the keep mask training
+used; `model.sample_content_dropped=true` drops the mel content as training drops it, so the
+content branch equals the sketch branch and content guidance has no effect; and, for the
+joint model, `model.sample_sketch_time=<t>` gives it the control's sketch moved to flow time
+`t` toward the noise sketch and stamped `t`; at 0 the sketch branch equals the unconditional
+one and the strength has no effect.
+
+```bash
+scripts/eval_steer.sh /path/to/dataset out \
+    'cond_music;sketch;/path/to/music.ckpt;cond_music' \
+    'cond_mel_meldrop;sketch_mel;/path/to/mel.ckpt;cond_mel (mel dropped);model.sample_dropped_groups=[mel]' \
+    'joint_t0_noast;joint_mel;/path/to/joint.ckpt;joint_mel (sketch t = 0, AST dropped);model.sample_sketch_time=0 model.sample_content_dropped=true'
+```
+
+runs every entry at each strength in `STRENGTHS` on the first `PAIRS` test rows (a sketch
+time 0 entry once), plus the entry with its own sketch (`matched`); without entries it runs
+seven defaults from `MUSIC_CKPT`, `MEL_CKPT` and `JOINT_CKPT`. `scripts/steer_table.py`
+then writes `out/table.csv`, `out/table.md` and listening examples with
+`out/examples/manifest.json`.
 
 ## Synths
 
