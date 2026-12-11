@@ -6,15 +6,16 @@ minutes per clip under load; ``--provider cuda`` needs onnxruntime's GPU build, 
 file does not have: ``uv run --no-sync --with "onnxruntime-gpu[cuda,cudnn]" python ...``.
 
   keys   rows 0..N-1 of the stored dataset (their source clips): note key and parameter error
-  audio  rows 0..N-1 of the audio dataset: prediction rendered by the Surge XT WCLAP, compared
+  audio  rows 0..N-1 of the audio dataset: prediction rendered by the synth's WCLAP, compared
          with the clip by the third-octave band profile; a folder per row for listening
 
 Typical usage::
 
     .venv/bin/python scripts/models/score.py keys --bundle bundle --source /data/audio \\
-        --stored /data/derived --rows 512 --out local/models/joint_mel/keys.json
+        --stored /data/derived --rows 512 --param-spec surge_simple \\
+        --out local/models/joint_mel/keys.json
     .venv/bin/python scripts/models/score.py audio --bundle bundle --source /data/audio \\
-        --rows 64 --out local/models/samples/joint_mel
+        --rows 64 --param-spec surge_simple --out local/models/samples/joint_mel
 """
 
 import argparse
@@ -31,14 +32,15 @@ import numpy as np
 import onnxruntime
 import torch
 
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, decode_model_output, require_note_params
+from synth_setter.params import ParamSpec, decode_model_output, require_note_params
 from synth_setter.render import RenderConfig, make_renderer
 from synth_setter.render_wclap import WclapRenderer
+from synth_setter.synths import resolve_param_spec
 
 log = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[2]
-RATE, FRAMES, VELOCITY = 44_100, 176_400, 100
+RATE, FRAMES = 44_100, 176_400
 # The headless test's threshold, as scripts/match_quality of the match-quality PR uses it.
 MATCH_PROFILE_LIMIT_DB = 6.0
 # The match-quality run drew its noise for 64 rows and 6 draws at once; the rows keep theirs.
@@ -151,27 +153,29 @@ def solve_jobs(bundle: Path, jobs: list[_Job], workers: int, provider: str) -> n
         return np.stack(pool.map(_solve, jobs, chunksize=1))
 
 
-def note_of(state: np.ndarray) -> tuple[int, tuple[float, float]]:
+def note_of(state: np.ndarray, spec: ParamSpec) -> tuple[int, tuple[float, float]]:
     """Decode the note of one model-space row.
 
     :param state: Model-space parameters.
+    :param spec: Spec the row is encoded with.
     :returns: Key, and the note's start and end in seconds.
     """
-    _, note = decode_model_output(np.asarray(state, dtype=np.float32), SURGE_SIMPLE_PARAM_SPEC)
+    _, note = decode_model_output(np.asarray(state, dtype=np.float32), spec)
     midi = require_note_params(note)
     start, end = midi["note_start_and_end"]
     return midi["pitch"], (float(start), float(end))
 
 
-def key_summary(states: np.ndarray, target: np.ndarray) -> dict[str, object]:
+def key_summary(states: np.ndarray, target: np.ndarray, spec: ParamSpec) -> dict[str, object]:
     """Compare predicted and true note keys and parameters.
 
     :param states: ``(rows, params)`` predictions.
     :param target: ``(rows, params)`` truth in model space.
+    :param spec: Spec the rows are encoded with.
     :returns: Key and parameter error statistics.
     """
     pairs = zip(states, target, strict=True)
-    off = np.array([abs(note_of(a)[0] - note_of(b)[0]) for a, b in pairs])
+    off = np.array([abs(note_of(a, spec)[0] - note_of(b, spec)[0]) for a, b in pairs])
     return {
         "rows": len(off),
         "key_exact": float((off == 0).mean()),
@@ -222,21 +226,21 @@ def write_wav(path: Path, audio: np.ndarray) -> None:
     path.write_bytes(header + pcm)
 
 
-def wclap(node: str) -> WclapRenderer:
-    """Build the Surge XT WCLAP renderer at clock seed 0.
+def wclap(node: str, param_spec: str) -> WclapRenderer:
+    """Build the synth's WCLAP renderer at clock seed 0.
 
     :param node: Node.js executable.
+    :param param_spec: Registered name of the synth.
     :returns: The renderer.
     """
     renderer = make_renderer(
         RenderConfig.model_validate(
             {
-                "plugin_state_path": str(REPO / "presets/surge-simple.fxp"),
+                "param_spec": param_spec,
                 "sample_rate": RATE,
                 "channels": 2,
-                "velocity": VELOCITY,
+                "velocity": resolve_param_spec(param_spec).velocity,
                 "signal_duration_seconds": FRAMES / RATE,
-                "synth_version": "1.3.4",
                 "backend": "wclap",
                 "wclap": {
                     "module_path": str(REPO / "wclap/module.wasm"),
@@ -267,7 +271,7 @@ def keys(args: argparse.Namespace) -> None:
         "bundle": str(args.bundle),
         "settings": args.set,
         "provider": args.provider,
-        **key_summary(states, target),
+        **key_summary(states, target, resolve_param_spec(args.param_spec)),
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1) + "\n")
@@ -288,7 +292,8 @@ def audio(args: argparse.Namespace) -> None:  # noqa: PLR0915 — one row loop, 
     states = solve_rows(
         args.bundle, args.source, rows, noise, args.set, args.workers, args.provider
     )
-    renderer = wclap(args.node)
+    renderer = wclap(args.node, args.param_spec)
+    spec = resolve_param_spec(args.param_spec)
     args.out.mkdir(parents=True, exist_ok=True)
     dataset = lance.dataset(str(args.source / "val.lance"))
     index = []
@@ -297,11 +302,11 @@ def audio(args: argparse.Namespace) -> None:  # noqa: PLR0915 — one row loop, 
         folder.mkdir(exist_ok=True)
         clip = dataset.take([row], columns=["audio"]).to_pydict()["audio"][0]
         reference = np.asarray(clip, dtype=np.float32).reshape(2, -1)
-        synth, _ = decode_model_output(state, SURGE_SIMPLE_PARAM_SPEC)
-        true_synth, _ = decode_model_output(truth, SURGE_SIMPLE_PARAM_SPEC)
-        (key, span), (true_key, true_span) = note_of(state), note_of(truth)
+        synth, _ = decode_model_output(state, spec)
+        true_synth, _ = decode_model_output(truth, spec)
+        (key, span), (true_key, true_span) = note_of(state, spec), note_of(truth, spec)
         playable = 0.0 <= span[0] < span[1] <= FRAMES / RATE
-        rerender = renderer.render(true_synth, true_key, VELOCITY, true_span)
+        rerender = renderer.render(true_synth, true_key, spec.velocity, true_span)
         write_wav(folder / "reference.wav", reference)
         write_wav(folder / "truth-rerender.wav", rerender)
         metrics = {
@@ -315,7 +320,7 @@ def audio(args: argparse.Namespace) -> None:  # noqa: PLR0915 — one row loop, 
             "param_mae_model_space": float(np.abs(state - truth).mean()),
         }
         if playable:
-            match = renderer.render(synth, key, VELOCITY, span)
+            match = renderer.render(synth, key, spec.velocity, span)
             write_wav(folder / "match.wav", match)
             metrics["match_profile_db"] = distance(match, reference)
         metrics["pass"] = bool(playable and metrics["match_profile_db"] < MATCH_PROFILE_LIMIT_DB)
@@ -339,7 +344,7 @@ def audio(args: argparse.Namespace) -> None:  # noqa: PLR0915 — one row loop, 
         "match_at_or_over_limit": int((scored >= MATCH_PROFILE_LIMIT_DB).sum()) + unplayable,
         "truth_rerender_profile_db_median": float(np.median(oracle)),
         "truth_rerender_at_or_over_limit": int((oracle >= MATCH_PROFILE_LIMIT_DB).sum()),
-        **key_summary(states, target),
+        **key_summary(states, target, spec),
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     (args.out / "index.json").write_text(json.dumps(index, indent=1) + "\n")
@@ -421,7 +426,8 @@ def switches(args: argparse.Namespace) -> None:  # noqa: PLR0915 — one table, 
             return solve._controls(waveform, defaults)[0].numpy()
 
     references = [sketch_of(np.asarray(clip, dtype=np.float32)) for clip in table["audio"]]
-    renderer = wclap(args.node)
+    renderer = wclap(args.node, args.param_spec)
+    spec = resolve_param_spec(args.param_spec)
     result: dict[str, object] = {
         "bundle": str(args.bundle),
         "rows": args.rows,
@@ -431,17 +437,17 @@ def switches(args: argparse.Namespace) -> None:  # noqa: PLR0915 — one table, 
     }
     for (name, design), leg in states.items():
         if design == "matched":
-            result["matched"][name] = key_summary(leg, target)  # type: ignore[index]
+            result["matched"][name] = key_summary(leg, target, spec)  # type: ignore[index]
             continue
         scores: dict[str, list[float]] = {group: [] for group in (*SWITCH_GROUPS, "mel")}
         unplayable = 0
         for index, state in enumerate(leg):
-            synth, _ = decode_model_output(state, SURGE_SIMPLE_PARAM_SPEC)
-            key, span = note_of(state)
+            synth, _ = decode_model_output(state, spec)
+            key, span = note_of(state, spec)
             if not 0.0 <= span[0] < span[1] <= FRAMES / RATE:
                 unplayable += 1
                 continue
-            rendered = sketch_of(renderer.render(synth, key, VELOCITY, span))
+            rendered = sketch_of(renderer.render(synth, key, spec.velocity, span))
             for group, value in adherence(rendered, references[swapped[index]]).items():
                 if value is not None:
                     scores[group].append(value)
@@ -463,6 +469,9 @@ def main() -> None:
     parser.add_argument("--ckpt", help="For switches: a checkpoint, for its sketch front ends.")
     parser.add_argument("--stats", help="For switches: its stats.npz.")
     parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument(
+        "--param-spec", required=True, help="Registered name of the synth the bundle is of."
+    )
     parser.add_argument("--source", type=Path, required=True, help="Root with val.lance audio.")
     parser.add_argument("--stored", type=Path, help="Root with stored columns; for keys.")
     parser.add_argument("--rows", type=int, required=True)

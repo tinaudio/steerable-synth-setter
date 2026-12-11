@@ -6,8 +6,8 @@ import lance
 import numpy as np
 import pyarrow as pa
 
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
 from synth_setter.sketch import SKETCH_PITCH_BINS, SKETCH_STORAGE_FRAMES
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC
 
 MEL_SHAPE = (2, 128, 401)
 AUDIO_SHAPE = (2, 176_400)

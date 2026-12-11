@@ -125,8 +125,16 @@ Pass the same `experiment=` the checkpoint was trained with. Metrics go to
 rendering, `audio/`. Evaluation is unseeded unless you pass `seed=<int>`.
 `model.sample_method=euler` samples with Euler instead of RK4.
 
-Run from the repository root: `render.plugin_state_path` is relative to the working
-directory.
+Renders start from the synth's own base state; `render.plugin_state_path` names another,
+relative to the working directory.
+
+## Synths
+
+`src/synth_setter/synths.py` is the one place a synth is named: each entry of `SYNTHS` joins a
+parameter spec to its plugin id and versions, WCLAP module digest, base state and SurgePy map.
+`param_spec=<name>` selects an entry for training; the checkpoint records it, and predict,
+render and export follow the checkpoint. Only `surge_simple` ships. A new entry needs its own
+dataset and, to render or export, an engine: a WCLAP module, or a SurgePy map.
 
 ## Predict
 
@@ -138,15 +146,13 @@ synth-setter-predict dataset_root=/path/to/dataset split=test \
     ckpt_path=/path/to/last.ckpt output_path=/path/to/predictions.lance
 
 python -m synth_setter.render /path/to/predictions.lance /path/to/audio \
-    --config '{"sample_rate": 44100, "channels": 2, "velocity": 100,
-               "signal_duration_seconds": 4.0,
-               "plugin_state_path": "presets/surge-simple.fxp",
-               "synth_version": "1.3.master.f7b97c68"}'
+    --config '{"param_spec": "surge_simple", "sample_rate": 44100, "channels": 2,
+               "velocity": 100, "signal_duration_seconds": 4.0}'
 ```
 
-Options are in `src/synth_setter/configs/predict.yaml`. `param_spec` names the parameter
-spec (default `surge_simple`). Use a fresh audio directory when the predictions or the
-render settings change.
+Options are in `src/synth_setter/configs/predict.yaml`. Predict decodes with the checkpoint's
+parameter spec; the render config names it in `param_spec`. Use a fresh audio directory when
+the predictions or the render settings change.
 
 ## WCLAP
 

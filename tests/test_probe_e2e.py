@@ -10,16 +10,12 @@ import pandas as pd
 import pytest
 import torch
 
-from tests.conftest import PRESET_OVERRIDE, WCLAP_OVERRIDES, read_metrics
+from tests.conftest import WCLAP_OVERRIDES, read_metrics
 
 pytestmark = pytest.mark.requires_surgepy
 
 _SHORT = ("trainer.max_steps=6", "trainer.min_steps=6", "trainer.val_check_interval=6")
-_PROBE_ON = (
-    "training.val_audio_probe=true",
-    "training.val_audio_probe_samples=2",
-    PRESET_OVERRIDE,
-)
+_PROBE_ON = ("training.val_audio_probe=true", "training.val_audio_probe_samples=2")
 
 
 @pytest.fixture(scope="module")

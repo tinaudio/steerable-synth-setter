@@ -6,7 +6,7 @@ run used are written beside the dataset as JSON.
 
 Typical usage::
 
-    synth-setter-predict dataset_root=/data/surge-simple split=test \\
+    synth-setter-predict dataset_root=/data/dataset split=test \\
         ckpt_path=/runs/sketch/checkpoints/last.ckpt output_path=/preds/sketch-test.lance
 """
 
@@ -35,7 +35,7 @@ from synth_setter.data import (
     load_dataset_statistics,
 )
 from synth_setter.model import SampleMethod, VSTFlowMatchingModule
-from synth_setter.params import ParamSpec, resolve_param_spec, spec_quantize_model_output
+from synth_setter.params import ParamSpec, spec_quantize_model_output
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ class PredictConfig(BaseModel):
     .. attribute :: split
        Split to predict.
     .. attribute :: param_spec
-       Registered name of the parameter spec the checkpoint was trained against.
+       Registered name of the checkpoint's parameter spec; ``None`` inherits it.
     .. attribute :: source_version
        Source Lance version to read.
     .. attribute :: sample_steps
@@ -94,7 +94,7 @@ class PredictConfig(BaseModel):
     ckpt_path: str = Field(min_length=1)
     output_path: str = Field(min_length=1)
     split: Literal["train", "val", "test"] = "test"
-    param_spec: str = Field(default="surge_simple", min_length=1)
+    param_spec: str | None = Field(default=None, min_length=1)
     source_version: PositiveInt | None = None
     sample_steps: PositiveInt | None = None
     # Non-strict so a Hydra integer override like ``cfg_strength=2`` widens to float.
@@ -265,12 +265,11 @@ def predict(config: PredictConfig) -> PredictConfig:
     :returns: The request as it ran, with every inherited field filled in; the same is
         written to :func:`used_config_path`.
     :raises FileExistsError: The output dataset already exists.
-    :raises ValueError: ``config.param_spec`` is not as wide as the checkpoint's rows.
+    :raises ValueError: ``config.param_spec`` is not the checkpoint's.
     """
     output = Path(config.output_path)
     if output.exists():
         raise FileExistsError(f"prediction dataset already exists: {output}")
-    spec = resolve_param_spec(config.param_spec)
     device = torch.device(
         ("cuda" if torch.cuda.is_available() else "cpu")
         if config.device == "auto"
@@ -282,11 +281,11 @@ def predict(config: PredictConfig) -> PredictConfig:
     )
     model = model.to(device).eval()
     hparams = model.hparams
-    if spec.encoded_width != hparams["num_params"]:
+    if config.param_spec not in (None, hparams["param_spec"]):
         raise ValueError(
-            f"param_spec {config.param_spec!r} is {spec.encoded_width} wide, but the "
-            f"checkpoint predicts {hparams['num_params']} columns"
+            f"param_spec {config.param_spec!r} is not the checkpoint's {hparams['param_spec']!r}"
         )
+    spec = model._param_spec
     if config.sample_method is not None:
         hparams["sample_method"] = config.sample_method
     sketch = model._sketch_controls
@@ -300,6 +299,7 @@ def predict(config: PredictConfig) -> PredictConfig:
 
     used = config.model_copy(
         update={
+            "param_spec": hparams["param_spec"],
             "source_version": source_version,
             "sample_steps": config.sample_steps or hparams["test_sample_steps"],
             "cfg_strength": float(inherit(config.cfg_strength, "test_cfg_strength")),

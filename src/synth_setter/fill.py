@@ -5,7 +5,7 @@ contiguous range of source rows) commits whole, so a reader only ever sees whole
 
 Typical usage::
 
-    synth-setter-fill --source /data/surge-simple-audio --out ~/data/surge-simple-derived
+    synth-setter-fill --source /data/audio --out ~/data/derived
 """
 
 import argparse

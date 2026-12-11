@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from synth_setter.data import LanceVSTDataModule
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC
 from tests.fixture import MEL_SHAPE
 
 _ROOT = os.environ.get("SYNTH_SETTER_DATASET_ROOT")

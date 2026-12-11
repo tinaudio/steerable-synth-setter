@@ -10,13 +10,7 @@ import pytest
 from hydra import compose, initialize_config_module
 from hydra.core.global_hydra import GlobalHydra
 
-from synth_setter.params import (
-    PARAM_SPECS,
-    SURGE_SIMPLE_PARAM_SPEC,
-    ContinuousParameter,
-    ParamSpec,
-    spec_quantize_model_output,
-)
+from synth_setter.params import ContinuousParameter, ParamSpec, spec_quantize_model_output
 from synth_setter.predict import (
     PRED_PARAMS_EFFECTIVE_FIELD,
     PRED_PARAMS_RAW_FIELD,
@@ -27,7 +21,7 @@ from synth_setter.predict import (
     used_config_path,
 )
 from synth_setter.render import RenderConfig, render_prediction_table
-from tests.conftest import REPO_ROOT
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC, SYNTHS, Synth
 
 _SHORT = ("trainer.max_steps=12", "trainer.min_steps=12", "trainer.val_check_interval=6")
 _TEST_ROWS = 8
@@ -100,22 +94,17 @@ def test_predict_writes_one_render_ready_row_per_source_row(
     np.testing.assert_allclose(_column(output, PRED_PARAMS_EFFECTIVE_FIELD), effective, atol=1e-6)
 
 
-def test_predict_with_another_registered_spec_quantizes_with_that_spec(
+def test_predict_refuses_another_spec_of_the_checkpoint_width(
     dataset_root: Path, checkpoint: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     width = SURGE_SIMPLE_PARAM_SPEC.encoded_width
-    toy = ParamSpec([ContinuousParameter(name=f"p{column}") for column in range(width)], [])
-    monkeypatch.setitem(PARAM_SPECS, "toy", toy)
-    output = tmp_path / "predictions.lance"
+    same_width = ParamSpec([ContinuousParameter(name=f"p{column}") for column in range(width)], [])
+    monkeypatch.setitem(SYNTHS, "same_width", Synth(same_width))
 
-    predict(_request(dataset_root, checkpoint, output, param_spec="toy"))
-
-    # Every toy column is continuous, so quantizing only clips; surge_simple snaps pitch.
-    np.testing.assert_allclose(
-        _column(output, PRED_PARAMS_EFFECTIVE_FIELD),
-        _column(output, PRED_PARAMS_RAW_FIELD).clip(-1, 1),
-        atol=1e-6,
-    )
+    with pytest.raises(ValueError, match="'same_width' is not the checkpoint's 'surge_simple'"):
+        predict(
+            _request(dataset_root, checkpoint, tmp_path / "out.lance", param_spec="same_width")
+        )
 
 
 def test_the_settings_a_run_used_are_written_beside_the_dataset_with_inherited_ones_filled_in(
@@ -124,6 +113,7 @@ def test_the_settings_a_run_used_are_written_beside_the_dataset_with_inherited_o
     output = tmp_path / "predictions.lance"
     request = _request(dataset_root, checkpoint, output, limit=1)
     assert (request.cfg_strength, request.sample_method, request.source_version) == (None,) * 3
+    assert request.param_spec is None
 
     used = predict(request)
 
@@ -132,6 +122,7 @@ def test_the_settings_a_run_used_are_written_beside_the_dataset_with_inherited_o
     # Inherited from the checkpoint; the test split has one version.
     assert (used.cfg_strength, used.sketch_cfg_strength) == (2.0, 2.0)
     assert (used.sample_method, used.source_version) == ("rk4", 1)
+    assert used.param_spec == "surge_simple"
 
 
 def test_one_seed_reproduces_every_prediction_and_another_seed_does_not(
@@ -175,8 +166,7 @@ def test_prediction_dataset_renders_later_and_resumes_where_it_stopped(
         channels=2,
         velocity=100,
         signal_duration_seconds=4.0,
-        plugin_state_path=str(REPO_ROOT / "presets" / "surge-simple.fxp"),
-        synth_version="1.3.master.f7b97c68",
+        param_spec="surge_simple",
     )
     audio = tmp_path / "audio"
 

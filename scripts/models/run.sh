@@ -6,7 +6,7 @@
 #     NATIVE_COND=<src of the full synth-setter repository at 8b804202> NATIVE_JOINT=<src at f612c003> \
 #     V3_SOLVE=<solve.onnx of the released sound-match-model-v3> \
 #     [OUT=<dir>] [BUNDLES=<dir>] [ZIP=<file.zip>] [STAGES="parity export check audio switches keys zip"] scripts/models/run.sh
-# Needs: make wclap-module wclap-bridge, node on PATH, gh (reads the v3 manifest from its private release).
+# Needs: make wclap-module wclap-bridge, node on PATH, gh (reads the v3 manifest from the DAW repository's release).
 #   parity  this repository's samples against each training commit's own code (parity.py)
 #   export  bundles of demo, cond_mel, joint_mel and joint_mel-noise (--joint-keep noise)
 #   check   each bundle against the v3 manifest and the torch path (bundle_check.py, same_graph.py)
@@ -69,7 +69,7 @@ fi
 # onnxruntime's GPU build is not in the lock file; on CPU a row takes minutes under load.
 score() {
   uv run --no-sync --with "onnxruntime-gpu[cuda,cudnn]" python scripts/models/score.py "$@" \
-    --source "$VAL" --provider cuda
+    --source "$VAL" --provider cuda --param-spec surge_simple
 }
 
 if has audio; then

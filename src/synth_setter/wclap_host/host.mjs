@@ -3,7 +3,7 @@
 //   node host.mjs BUNDLE      BUNDLE is third_party/opendaw/opendaw-bridge.mjs (make wclap-bridge)
 //
 // A frame is "WCL1", a little-endian u32 header length, a JSON header, then header.payloadBytes raw bytes.
-//   hello  -> {op, module, state, clapId, sampleRate, seed}
+//   hello  -> {op, module, state, stateOffset, clapId, sampleRate, seed}    stateOffset: bytes of the state file before the CLAP state
 //          <- {ok, params: [{id, name, min, max}], moduleSha256, node}
 //   render -> {op, id, frames, parameters: [{param_id, value}], notes: [BridgeRender.NoteEvent]}
 //          <- {ok, id, settlingCalls, rssBytes} + left f32[frames] + right f32[frames]
@@ -17,8 +17,6 @@ import {pathToFileURL} from "node:url"
 
 const MAGIC = Buffer.from("WCL1")
 const PREFIX_BYTES = MAGIC.length + 4
-// A .fxp is this header, then Surge's `sub3` chunk, which is the CLAP state
-const FXP_HEADER_BYTES = 60
 const CLOCK_EPOCH_MS = 1_700_000_000_000
 
 // With a seed, crypto.getRandomValues, performance.now and Date.now answer from this state, reset per render.
@@ -64,11 +62,11 @@ const send = (header, ...payload) => {
 }
 
 const session = {}
-const hello = async ({module, state, clapId, sampleRate, seed}) => {
+const hello = async ({module, state, stateOffset, clapId, sampleRate, seed}) => {
     const bytes = new Uint8Array(readFileSync(module))
     // kept alive so per-render instances reuse V8's compiled code
     const kept = await WebAssembly.compile(bytes)
-    const baseState = new Uint8Array(readFileSync(state)).slice(FXP_HEADER_BYTES)
+    const baseState = new Uint8Array(readFileSync(state)).slice(stateOffset)
     Object.assign(session, {module: bytes, kept, baseState, clapId, sampleRate})
     pin.seed = seed
     reseed()

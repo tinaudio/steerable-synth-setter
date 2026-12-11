@@ -55,8 +55,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: wclap/module.wasm
-          # render_wclap.py holds the pinned digest: a new pin misses the cache.
-          key: wclap-module-${{ hashFiles('src/synth_setter/render_wclap.py') }}
+          # synths.py holds the pinned digest: a new pin misses the cache.
+          key: wclap-module-${{ hashFiles('src/synth_setter/synths.py') }}
       - name: Download the WCLAP module
         if: steps.wclap-module.outputs.cache-hit != 'true'
         env:

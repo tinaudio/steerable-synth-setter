@@ -47,7 +47,9 @@ def main() -> None:
     audio = lance.dataset(str(args.source / "val.lance")).take(
         list(range(CLIPS)), columns=["audio"]
     )
-    noise = np.random.default_rng(0).standard_normal((CLIPS, 1, 92)).astype(np.float32)
+    # The parameter width is the graph's own: its noise input's.
+    width = next(i.shape[-1] for i in sessions[0].get_inputs() if i.name == "noise")
+    noise = np.random.default_rng(0).standard_normal((CLIPS, 1, width)).astype(np.float32)
     cases = []
     for index, clip in enumerate(audio.to_pydict()["audio"]):
         waveform = np.asarray(clip, dtype=np.float32).reshape(1, 2, -1)

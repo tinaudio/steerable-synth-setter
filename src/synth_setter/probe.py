@@ -32,7 +32,6 @@ from lightning import Callback, LightningModule, Trainer
 from lightning.pytorch.loggers import WandbLogger
 
 from synth_setter.audio_metrics import AGGREGATED_METRICS_FILENAME, load_aggregated_metrics
-from synth_setter.params import resolve_param_spec
 from synth_setter.predict import SOURCE_ROW_FIELD, write_prediction_rows
 from synth_setter.render import RenderConfig
 from synth_setter.sketch import SKETCH_CTRL_FIELD
@@ -45,6 +44,7 @@ from synth_setter.sketch_adherence import (
     SKETCH_TARGETS_FILENAME,
     load_sketch_adherence,
 )
+from synth_setter.synths import resolve_param_spec
 from synth_setter.utils import plain_cpu_tensor
 
 log = logging.getLogger(__name__)

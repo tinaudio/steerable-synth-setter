@@ -13,7 +13,7 @@ test-gpu: ## The compiled-path regression test; needs a CUDA GPU
 
 # From WCLAP_ARCHIVE when given, else from this repository's release.
 WCLAP_RELEASE := wclap-module-v1
-WCLAP_MODULE_SHA256 := $(shell sed -n 's/^WCLAP_MODULE_SHA256: Final = "\(.*\)"$$/\1/p' src/synth_setter/render_wclap.py)
+WCLAP_MODULE_SHA256 := $(shell sed -n 's/^SURGE_XT_WCLAP_SHA256: Final = "\(.*\)"$$/\1/p' src/synth_setter/synths.py)
 wclap-module: ## Write wclap/module.wasm, the module render.backend=wclap runs
 	mkdir -p wclap
 	if [ -n "$(WCLAP_ARCHIVE)" ]; then \

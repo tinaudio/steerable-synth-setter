@@ -1,16 +1,13 @@
 """SurgePy renders the surge_simple patch into audio of the dataset's shape."""
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, require_note_params
+from synth_setter.params import require_note_params
 from synth_setter.render import RenderConfig, SurgePyRenderer
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC
 
 pytestmark = pytest.mark.requires_surgepy
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope="module")
@@ -25,8 +22,7 @@ def renderer() -> SurgePyRenderer:
             channels=2,
             velocity=100,
             signal_duration_seconds=4.0,
-            plugin_state_path=str(_REPO_ROOT / "presets" / "surge-simple.fxp"),
-            synth_version="1.3.master.f7b97c68",
+            param_spec="surge_simple",
         )
     )
 

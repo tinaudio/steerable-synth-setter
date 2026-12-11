@@ -20,6 +20,8 @@ from lightning.pytorch.utilities.types import STEP_OUTPUT
 from lightning_utilities.core.rank_zero import rank_zero_only
 from omegaconf import DictConfig, OmegaConf
 
+from synth_setter.synths import resolve_param_spec
+
 log = logging.getLogger(__name__)
 
 # The full repository's scheduler class, named by its checkpoints' pickled hyperparameters.
@@ -73,6 +75,10 @@ def register_resolvers() -> None:
     """Register the OmegaConf resolvers the configs use; safe to call repeatedly."""
     if not OmegaConf.has_resolver("mul"):
         OmegaConf.register_new_resolver("mul", lambda x, y: x * y)
+    if not OmegaConf.has_resolver("param_width"):
+        OmegaConf.register_new_resolver(
+            "param_width", lambda name: resolve_param_spec(name).encoded_width
+        )
 
 
 @jaxtyped(typechecker=beartype)

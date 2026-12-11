@@ -18,7 +18,7 @@ from synth_setter.predict import PRED_PARAMS_EFFECTIVE_FIELD, TARGET_PARAMS_FIEL
 from synth_setter.probe_check import PROBE_DIRNAME, check_probes
 from synth_setter.render import RenderConfig
 from synth_setter.utils import close_loggers
-from tests.conftest import ACCELERATOR, PRESET_OVERRIDE, WCLAP_OVERRIDES, compose_cfg, read_metrics
+from tests.conftest import ACCELERATOR, WCLAP_OVERRIDES, compose_cfg, read_metrics
 
 pytestmark = pytest.mark.requires_surgepy
 
@@ -34,7 +34,6 @@ _PROBE = (
     "training.val_audio_probe=true",
     "training.val_audio_probe_blocking=true",
     f"training.val_audio_probe_samples={_ROWS}",
-    PRESET_OVERRIDE,
 )
 # The default path: a background probe, validations much closer together than a probe takes.
 _DEFAULT_STEPS = (6, 12)
@@ -47,7 +46,6 @@ _DEFAULT_CYCLES = (
 _DEFAULT_PROBE = (
     "training.val_audio_probe=true",
     f"training.val_audio_probe_samples={_ROWS}",
-    PRESET_OVERRIDE,
 )
 _CLIPS = {"reference": "target.wav", "prediction": "pred.wav"}
 # One 16-bit step: parameters and WAV samples both pass through float32 on the way to disk.

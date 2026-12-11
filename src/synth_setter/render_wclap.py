@@ -1,11 +1,11 @@
-"""Render one parameterized MIDI note through the Surge XT WCLAP hosted by openDAW's bridge.
+"""Render one parameterized MIDI note through a synth's WCLAP hosted by openDAW's bridge.
 
 Usage::
 
     renderer = WclapRenderer(RenderConfig.from_cfg(cfg.render))  # render.backend=wclap
     audio = renderer.render(synth_params, 60, 100, (0.0, 0.5))
 
-The plugin has no file access: a patch that needs Surge factory content renders wrong.
+The plugin has no file access: a state that needs factory content renders wrong.
 """
 
 from __future__ import annotations
@@ -35,21 +35,14 @@ from synth_setter.params import (
     ParameterValue,
     ParamSpec,
     require_scalar_synth_params,
-    resolve_param_spec,
 )
-from synth_setter.render import (
-    _SURGE_SIMPLE_PARAMETERS,
-    RenderConfig,
-    _validate_rendered_audio,
-)
+from synth_setter.render import RenderConfig, _validate_rendered_audio
+from synth_setter.synths import resolve_synth
 
 log = logging.getLogger(__name__)
 
-# SHA-256 of the pinned module.wasm, and the CLAP id it registers.
-WCLAP_MODULE_SHA256: Final = "1478715fcd43cf741652b795a7309534e08c9d7c37cae782b544a5c513d9dca0"
-SURGE_XT_CLAP_ID: Final = "com.tinaudio.surge-xt-134"
-# openDAW fork commit vendored in third_party/opendaw/src.
-OPENDAW_FORK_COMMIT: Final = "717e58604dbf9ce38eccb0bf22adb15173ae0934"
+# Git tree id of sound-match/surge-xt-webclap in the openDAW fork: the module's build inputs.
+WCLAP_BUILD_INPUTS_TREE: Final = "457c6da2ec97e653d338f27269da4035c71adf69"
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 BRIDGE_BUNDLE: Final = _REPO_ROOT / "third_party" / "opendaw" / "opendaw-bridge.mjs"
@@ -117,18 +110,21 @@ def read_frame(stream: IO[bytes]) -> tuple[dict[str, Any], bytes]:
     return header, _read_exactly(stream, int(header["payloadBytes"]))
 
 
-def resolve_clap_ids(reported: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+def resolve_clap_ids(
+    reported: Sequence[Mapping[str, Any]], display_names: Mapping[str, str]
+) -> dict[str, int]:
     """Map every spec parameter to the CLAP id the live plugin reports for it.
 
     :param reported: The plugin's parameters after the baseline state: ``id`` and ``name``.
+    :param display_names: The plugin's name of each spec parameter.
     :returns: Spec parameter name to CLAP parameter id.
-    :raises ValueError: A spec parameter's Surge display name is reported zero or several times.
+    :raises ValueError: A spec parameter's display name is reported zero or several times.
     """
     ids_by_name: dict[str, list[int]] = {}
     for parameter in reported:
         ids_by_name.setdefault(parameter["name"], []).append(int(parameter["id"]))
     resolved = {}
-    for name, (_, display_name) in _SURGE_SIMPLE_PARAMETERS.items():
+    for name, display_name in display_names.items():
         ids = ids_by_name.get(display_name, [])
         if len(ids) != 1:
             raise ValueError(
@@ -139,14 +135,18 @@ def resolve_clap_ids(reported: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return resolved
 
 
-def verify_clap_ids(reported: Sequence[Mapping[str, Any]], spec: ParamSpec) -> None:
+def verify_clap_ids(
+    reported: Sequence[Mapping[str, Any]], spec: ParamSpec, display_names: Mapping[str, str]
+) -> None:
     """Check the CLAP ids and ranges baked into a spec against what the live plugin reports.
 
     :param reported: The plugin's parameters after the baseline state: ``id``, ``name``,
         ``min`` and ``max``.
     :param spec: Spec whose event module carries the ids.
-    :raises ValueError: An id is reported zero or several times, names another parameter,
-        or the plugin's range does not cover every value the module can emit.
+    :param display_names: The plugin's name of each spec parameter.
+    :raises ValueError: A parameter has no display name, an id is reported zero or several
+        times or names another parameter, or the plugin's range does not cover every value
+        the module can emit.
     """
     assert spec.event_module is not None
     by_id: dict[int, list[Mapping[str, Any]]] = {}
@@ -156,7 +156,9 @@ def verify_clap_ids(reported: Sequence[Mapping[str, Any]], spec: ParamSpec) -> N
         spec.synth_params, spec.event_module.get_buffer("param_id").tolist(), strict=True
     ):
         assert isinstance(parameter, ContinuousParameter)
-        display_name = _SURGE_SIMPLE_PARAMETERS[parameter.name][1]
+        if parameter.name not in display_names:
+            raise ValueError(f"the synth gives {parameter.name!r} no display name")
+        display_name = display_names[parameter.name]
         hits = by_id.get(clap_id, [])
         if len(hits) != 1 or hits[0]["name"] != display_name:
             raise ValueError(
@@ -450,7 +452,7 @@ class _Host:
 
 
 class WclapRenderer:
-    """Render Surge patches through the Surge XT WCLAP hosted by openDAW's bridge in Node.
+    """Render a synth's patches through its WCLAP module hosted by openDAW's bridge in Node.
 
     Renders start from the baseline patch and are deterministic per ``render.wclap.seed``.
 
@@ -461,7 +463,7 @@ class WclapRenderer:
     .. attribute :: signal_duration_seconds
        Duration of each rendered sample.
     .. attribute :: plugin_state_path
-       Absolute path of the baseline ``.fxp`` patch.
+       Absolute path of the base state file.
     """
 
     sample_rate: int
@@ -472,14 +474,16 @@ class WclapRenderer:
     def __init__(self, config: RenderConfig) -> None:
         """Check everything a render needs that can be checked without starting the host.
 
-        :param config: Audio format, Surge patch identity, and the ``wclap`` settings.
+        :param config: Audio format, synth, and the ``wclap`` settings.
         :raises FileNotFoundError: Node, the bridge bundle or ``module.wasm`` is missing.
-        :raises ValueError: The module is not the pinned one.
+        :raises ValueError: The synth declares no plugin, or the module is not its pinned one.
         """
+        synth = resolve_synth(config.param_spec)
+        self._plugin = synth.require_plugin(config.param_spec)
         self.sample_rate = config.sample_rate
         self.channels = config.channels
         self.signal_duration_seconds = config.signal_duration_seconds
-        self.plugin_state_path = str(Path(config.plugin_state_path).expanduser().resolve())
+        self.plugin_state_path = config.state_path()
         node = shutil.which(str(Path(config.wclap.node_path).expanduser()))
         if node is None:
             raise FileNotFoundError(
@@ -498,13 +502,13 @@ class WclapRenderer:
                 "render.wclap.module_path"
             )
         module_digest = hashlib.sha256(self._module.read_bytes()).hexdigest()
-        if module_digest != WCLAP_MODULE_SHA256:
+        if module_digest != self._plugin.module_sha256:
             raise ValueError(
                 f"{self._module} has SHA-256 {module_digest}, not the golden bundle's "
-                f"{WCLAP_MODULE_SHA256}"
+                f"{self._plugin.module_sha256}"
             )
         self._seed = config.wclap.seed
-        self._spec = resolve_param_spec(config.param_spec)
+        self._spec = synth.spec
         self._host: _Host | None = None
         self._reported: list[dict[str, Any]] = []
         self._next_id = 0
@@ -531,7 +535,8 @@ class WclapRenderer:
             "op": "hello",
             "module": str(self._module),
             "state": self.plugin_state_path,
-            "clapId": SURGE_XT_CLAP_ID,
+            "stateOffset": self._plugin.state_header_bytes,
+            "clapId": self._plugin.clap_id,
             "sampleRate": self.sample_rate,
             "seed": self._seed,
         }
@@ -542,7 +547,7 @@ class WclapRenderer:
                 raise WclapRenderError(
                     f"the WCLAP did not load: {reply['message']}\n{host.last_output()}"
                 )
-            verify_clap_ids(reply["params"], self._spec)
+            verify_clap_ids(reply["params"], self._spec, self._plugin.display_names)
             self._reported = reply["params"]
             unless_started.pop_all()
         self._host = host
@@ -653,13 +658,13 @@ class WclapRenderer:
         :param note_start_and_end: Note start and end in seconds, inside the clip; the
             plugin's onset is not realigned.
         :returns: Rendered float32 audio shaped ``(channels, samples)``.
-        :raises KeyError: A parameter has no mapped Surge identity.
+        :raises KeyError: A parameter is not one of the spec's synth parameters.
         :raises ValueError: Note timing or velocity is invalid, or the host refused the request.
         """
         scalar_params = require_scalar_synth_params(params)
-        unknown = sorted(scalar_params.keys() - _SURGE_SIMPLE_PARAMETERS.keys())
+        unknown = sorted(scalar_params.keys() - {p.name for p in self._spec.synth_params})
         if unknown:
-            raise KeyError(f"unknown Surge parameter key(s): {', '.join(unknown)}")
+            raise KeyError(f"unknown synth parameter key(s): {', '.join(unknown)}")
         start, end = note_start_and_end
         if not 0.0 <= start < end <= self.signal_duration_seconds:
             raise ValueError("note times must satisfy 0 <= start < end <= signal duration")

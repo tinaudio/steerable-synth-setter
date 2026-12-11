@@ -30,7 +30,7 @@ import torch
 from synth_setter.data import LanceMapDataset, PrepareBatchCollate, load_dataset_statistics
 from synth_setter.export import SOLVE_INPUTS, Solve
 from synth_setter.model import VSTFlowMatchingModule
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, decode_model_output, require_note_params
+from synth_setter.params import ParamSpec, decode_model_output, require_note_params
 
 log = logging.getLogger(__name__)
 
@@ -92,13 +92,14 @@ def run_torch(solve: Solve, fed: dict[str, np.ndarray], device: str) -> np.ndarr
         )
 
 
-def key(row: np.ndarray) -> int:
+def key(row: np.ndarray, spec: ParamSpec) -> int:
     """Decode the note key of one model-space row.
 
     :param row: Model-space parameters.
+    :param spec: Spec the row is encoded with.
     :returns: MIDI pitch.
     """
-    _, note = decode_model_output(np.asarray(row, dtype=np.float32), SURGE_SIMPLE_PARAM_SPEC)
+    _, note = decode_model_output(np.asarray(row, dtype=np.float32), spec)
     return require_note_params(note)["pitch"]
 
 
@@ -155,7 +156,9 @@ def main() -> None:
     clips = [
         np.asarray(clip, dtype=np.float32).reshape(1, 2, -1) for clip in audio.to_pydict()["audio"]
     ]
-    noise = np.random.default_rng(0).standard_normal((FEATURE_CLIPS, 1, 92)).astype(np.float32)
+    spec = model._param_spec
+    width = spec.encoded_width
+    noise = np.random.default_rng(0).standard_normal((FEATURE_CLIPS, 1, width)).astype(np.float32)
 
     graph = []
     for index in range(GRAPH_CLIPS):
@@ -212,7 +215,9 @@ def main() -> None:
         "mean_abs": float(difference.mean()),
         "max_abs_per_row": [float(row.max()) for row in difference],
         "same_note_key": int(
-            sum(key(a) == key(b) for a, b in zip(from_audio, from_columns, strict=True))
+            sum(
+                key(a, spec) == key(b, spec) for a, b in zip(from_audio, from_columns, strict=True)
+            )
         ),
         "mel_max_abs_standardised": float((front_mel - mel).abs().max()),
         "mel_mean_abs_standardised": float((front_mel - mel).abs().mean()),

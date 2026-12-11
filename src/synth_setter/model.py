@@ -29,11 +29,12 @@ from synth_setter import networks, utils
 from synth_setter.metrics import (
     BestSwapParamMSE,
     NumberGroupOptimalAssignmentParamMSE,
+    has_midi_pitch,
     midi_pitch_residuals,
 )
 from synth_setter.networks import JointSketchDiT, SketchControlTokens
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, resolve_param_spec
 from synth_setter.sketch import SKETCH_CTRL_FIELD, SketchControls, resolve_sketch_controls
+from synth_setter.synths import UNRECORDED_PARAM_SPEC, resolve_param_spec
 from synth_setter.utils import install_dynamo_typecheck_bypass, local_file
 
 # Checkpoints of the full synth-setter repository pickle their networks and scheduler under
@@ -456,6 +457,7 @@ class VSTFlowMatchingModule(LightningModule):
         # Keyword-only: a stale positional caller would silently train at a bogus width.
         *,
         num_params: int,
+        param_spec: str = UNRECORDED_PARAM_SPEC,
         sketch_controls: SketchControls = None,
         sample_method: SampleMethod = "rk4",
         sketch_dropout_rate: float = 0.1,
@@ -476,6 +478,8 @@ class VSTFlowMatchingModule(LightningModule):
         :param optimizer: Optimizer factory (Hydra ``_partial_: true``).
         :param scheduler: Scheduler factory (Hydra ``_partial_: true``).
         :param num_params: Parameter-vector width.
+        :param param_spec: Registered name of the spec the rows are encoded with; saved in
+            the checkpoint.
         :param sketch_controls: Sketch-control spec, or ``None`` for the baseline.
         :param sample_method: Integrator for validation, test and prediction.
         :param sketch_dropout_rate: Per-sketch-group drop probability.
@@ -489,12 +493,13 @@ class VSTFlowMatchingModule(LightningModule):
         :param test_cfg_strength: Content guidance scale at test and prediction.
         :param test_sketch_cfg_strength: Sketch guidance scale at test and prediction.
         :param compile: Compile the encoder and vector field at fit setup.
-        :raises ValueError: The parameter spec width differs from ``num_params``.
+        :raises ValueError: ``param_spec`` is not registered, or is not ``num_params`` wide.
         """
         super().__init__()
-        if SURGE_SIMPLE_PARAM_SPEC.encoded_width != num_params:
+        spec = resolve_param_spec(param_spec)
+        if spec.encoded_width != num_params:
             raise ValueError(
-                f"surge_simple encoded width {SURGE_SIMPLE_PARAM_SPEC.encoded_width} "
+                f"{param_spec} encoded width {spec.encoded_width} "
                 f"does not match num_params {num_params}"
             )
 
@@ -527,7 +532,7 @@ class VSTFlowMatchingModule(LightningModule):
             else None
         )
 
-        self._param_spec = SURGE_SIMPLE_PARAM_SPEC
+        self._param_spec = spec
         # Batch-size-weighted sums of the two per-parameter error vectors over the epoch.
         self._epoch_param_mse: torch.Tensor | None = None
         self._epoch_param_mse_rows = 0
@@ -565,10 +570,11 @@ class VSTFlowMatchingModule(LightningModule):
 
     @jaxtyped(typechecker=beartype)
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Reject a full-repository checkpoint trained with a setting this model lacks.
+        """Reject a checkpoint of another spec, or of a setting this model lacks.
 
         :param checkpoint: Checkpoint mapping about to be restored.
-        :raises ValueError: A dropped hyperparameter differs from the value this model fixes.
+        :raises ValueError: The checkpoint's spec is not this model's, or a dropped hyperparameter
+            differs from the value this model fixes.
         """
         hparams = checkpoint.get("hyper_parameters", {})
         for name, fixed in _FULL_REPOSITORY_FIXED.items():
@@ -576,9 +582,12 @@ class VSTFlowMatchingModule(LightningModule):
                 raise ValueError(
                     f"checkpoint has {name}={hparams[name]!r}; this model has {fixed!r}"
                 )
-        spec = hparams.get("param_spec")
-        if spec is not None and resolve_param_spec(spec) is not self._param_spec:
-            raise ValueError(f"checkpoint param_spec {spec!r} is not this model's")
+        spec = hparams.get("param_spec", UNRECORDED_PARAM_SPEC)
+        if spec != self.hparams["param_spec"]:
+            raise ValueError(
+                f"checkpoint param_spec {spec!r} is not this model's "
+                f"{self.hparams['param_spec']!r}"
+            )
 
     def _sample_time(self, n: int, device: torch.device) -> torch.Tensor:
         return torch.rand(n, 1, device=device)
@@ -1002,7 +1011,7 @@ class VSTFlowMatchingModule(LightningModule):
         )
 
         self._log_fixed_time_endpoint_mse(stage, batch, noise)
-        if stage == "val":
+        if stage == "val" and has_midi_pitch(self._param_spec):
             self._log_validation_pitch_residuals(pred_params, batch["params"])
         number_group_metric = getattr(self, f"{stage}_param_mse_number_group_optimal_assignment")
         best_swap_metric = getattr(self, f"{stage}_param_mse_best_swap")

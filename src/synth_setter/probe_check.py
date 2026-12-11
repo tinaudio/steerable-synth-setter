@@ -27,7 +27,6 @@ from synth_setter.audio_metrics import AGGREGATED_METRICS_FILENAME, METRICS_FILE
 from synth_setter.params import (
     ParamSpec,
     decode_model_output,
-    resolve_param_spec,
     spec_quantize_model_output,
 )
 from synth_setter.predict import (
@@ -45,6 +44,7 @@ from synth_setter.probe import (
 )
 from synth_setter.render import RenderConfig
 from synth_setter.sketch_adherence import AUDIO_DIRNAME, METRICS_DIRNAME, PREDICTIONS_DIRNAME
+from synth_setter.synths import resolve_param_spec
 
 log = logging.getLogger(__name__)
 

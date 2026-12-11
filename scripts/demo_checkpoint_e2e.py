@@ -45,7 +45,6 @@ from torch.utils.data import DataLoader, Subset
 
 from synth_setter.data import LanceMapDataset, PrepareBatchCollate, load_dataset_statistics
 from synth_setter.model import VSTFlowMatchingModule
-from synth_setter.params import resolve_param_spec
 from synth_setter.predict import (
     PRED_PARAMS_EFFECTIVE_FIELD,
     PRED_PARAMS_RAW_FIELD,
@@ -62,6 +61,7 @@ from synth_setter.sketch_adherence import (
     SKETCH_META_FILENAME,
     SKETCH_TARGETS_FILENAME,
 )
+from synth_setter.synths import resolve_param_spec
 from synth_setter.utils import local_file, register_resolvers
 
 log = logging.getLogger(__name__)

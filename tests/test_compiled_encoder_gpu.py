@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from synth_setter.model import VSTFlowMatchingModule
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC
 
 pytestmark = [
     pytest.mark.slow,

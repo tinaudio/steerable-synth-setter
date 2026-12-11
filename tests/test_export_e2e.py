@@ -12,8 +12,6 @@ import torch
 
 from synth_setter.data import _mel_sketch_group
 from synth_setter.export import (
-    BASE_PATCH,
-    FXP_HEADER_BYTES,
     SAMPLE_RATE,
     SAMPLES,
     SOLVE_INPUTS,
@@ -25,7 +23,7 @@ from synth_setter.model import SampleMethod, VSTFlowMatchingModule
 from synth_setter.params import EventTensors
 from synth_setter.sketch import NUM_SKETCH_TRACK_ROWS, SKETCH_PITCH_SLICE
 from synth_setter.sketch_adherence import extract_sketch_controls_batch
-from tests.conftest import PATHS
+from tests.conftest import PATHS, REPO_ROOT
 
 # Sampler steps of every export test; CPU-only CI runs these.
 _STEPS = 5
@@ -303,7 +301,9 @@ def test_manifest_declares_the_files_and_inputs_the_contract_requires(
         data = (bundle / entry["file"]).read_bytes()
         assert entry["bytes"] == len(data)
         assert entry["sha256"] == hashlib.sha256(data).hexdigest()
-    assert (bundle / "state.bin").read_bytes() == BASE_PATCH.read_bytes()[FXP_HEADER_BYTES:]
+    # A .fxp is a 60-byte header, then the CLAP state.
+    preset = (REPO_ROOT / "presets" / "surge-simple.fxp").read_bytes()
+    assert (bundle / "state.bin").read_bytes() == preset[60:]
     assert manifest["plugin"] == {"id": "com.tinaudio.surge-xt-134", "versions": ["1.3.4"]}
 
     solve = _session(bundle)

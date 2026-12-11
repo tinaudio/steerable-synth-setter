@@ -1,4 +1,4 @@
-"""Render predictions and their targets as single MIDI notes through Surge."""
+"""Render predictions and their targets as single MIDI notes through a registered synth."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import shutil
 from collections.abc import Generator, Mapping
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -20,12 +20,9 @@ from synth_setter.params import (
     decode_model_output,
     require_note_params,
     require_scalar_synth_params,
-    resolve_param_spec,
     spec_quantize_model_output,
 )
-
-if TYPE_CHECKING:
-    from synth_setter.render_wclap import WclapRenderer
+from synth_setter.synths import resolve_param_spec, resolve_synth
 
 # Surge's legacy automation scale for integer parameters.
 _SURGE_INT_NORMALIZED_OFFSET = 0.005
@@ -35,103 +32,6 @@ _SURGEPY_NATIVE_CHANNELS = 2
 # git never abbreviates below seven digits, so a shorter stamp cannot name a commit.
 _MIN_ABBREVIATED_COMMIT = 7
 _HEX_DIGITS = frozenset("0123456789abcdef")
-
-# Engine build and patch parameter count the IDs below were read from; renders refuse on drift.
-SURGEPY_VERSION = "1.3.master.f7b97c68"
-_SURGE_SIMPLE_PATCH_PARAMETER_COUNT = 762
-
-# Spec parameter name -> (Surge synth-side ID, Surge display name) in the baseline patch.
-_SURGE_SIMPLE_PARAMETERS: dict[str, tuple[int, str]] = {
-    "a_amp_eg_attack": (320, "A Amp EG Attack"),
-    "a_amp_eg_decay": (322, "A Amp EG Decay"),
-    "a_amp_eg_release": (325, "A Amp EG Release"),
-    "a_amp_eg_sustain": (324, "A Amp EG Sustain"),
-    "a_filter_1_cutoff": (308, "A Filter 1 Cutoff"),
-    "a_filter_1_feg_mod_amount": (310, "A Filter 1 FEG Mod Amount"),
-    "a_filter_1_resonance": (309, "A Filter 1 Resonance"),
-    "a_filter_2_cutoff": (314, "A Filter 2 Cutoff"),
-    "a_filter_2_feg_mod_amount": (318, "A Filter 2 FEG Mod Amount"),
-    "a_filter_2_resonance": (316, "A Filter 2 Resonance"),
-    "a_filter_eg_attack": (328, "A Filter EG Attack"),
-    "a_filter_eg_decay": (330, "A Filter EG Decay"),
-    "a_filter_eg_release": (333, "A Filter EG Release"),
-    "a_filter_eg_sustain": (332, "A Filter EG Sustain"),
-    "a_highpass": (303, "A Highpass"),
-    "a_noise_volume": (291, "A Noise Volume"),
-    "a_osc_1_pitch": (224, "A Osc 1 Pitch"),
-    "a_osc_1_sawtooth": (225, "A Osc 1 Sawtooth"),
-    "a_osc_1_width": (228, "A Osc 1 Width"),
-    "a_osc_1_sync": (229, "A Osc 1 Sync"),
-    "a_osc_1_volume": (271, "A Osc 1 Volume"),
-    "a_osc_1_pulse": (226, "A Osc 1 Pulse"),
-    "a_osc_1_triangle": (227, "A Osc 1 Triangle"),
-    "a_osc_2_pitch": (236, "A Osc 2 Pitch"),
-    "a_osc_2_sawtooth": (237, "A Osc 2 Sawtooth"),
-    "a_osc_2_width": (240, "A Osc 2 Width"),
-    "a_osc_2_sync": (241, "A Osc 2 Sync"),
-    "a_osc_2_volume": (275, "A Osc 2 Volume"),
-    "a_osc_2_pulse": (238, "A Osc 2 Pulse"),
-    "a_osc_2_triangle": (239, "A Osc 2 Triangle"),
-    "a_osc_3_pitch": (248, "A Osc 3 Pitch"),
-    "a_osc_3_sawtooth": (249, "A Osc 3 Sawtooth"),
-    "a_osc_3_width": (252, "A Osc 3 Width"),
-    "a_osc_3_sync": (253, "A Osc 3 Sync"),
-    "a_osc_3_volume": (279, "A Osc 3 Volume"),
-    "a_osc_3_pulse": (250, "A Osc 3 Pulse"),
-    "a_osc_3_triangle": (251, "A Osc 3 Triangle"),
-    "a_lfo_1_amplitude": (339, "A LFO 1 Amplitude"),
-    "a_lfo_1_attack": (344, "A LFO 1 Attack"),
-    "a_lfo_1_decay": (346, "A LFO 1 Decay"),
-    "a_lfo_1_deform": (340, "A LFO 1 Deform"),
-    "a_lfo_1_hold": (345, "A LFO 1 Hold"),
-    "a_lfo_1_phase": (338, "A LFO 1 Phase"),
-    "a_lfo_1_rate": (337, "A LFO 1 Rate"),
-    "a_lfo_1_release": (348, "A LFO 1 Release"),
-    "a_lfo_1_sustain": (347, "A LFO 1 Sustain"),
-    "a_lfo_2_amplitude": (352, "A LFO 2 Amplitude"),
-    "a_lfo_2_attack": (357, "A LFO 2 Attack"),
-    "a_lfo_2_decay": (359, "A LFO 2 Decay"),
-    "a_lfo_2_deform": (353, "A LFO 2 Deform"),
-    "a_lfo_2_hold": (358, "A LFO 2 Hold"),
-    "a_lfo_2_phase": (351, "A LFO 2 Phase"),
-    "a_lfo_2_rate": (350, "A LFO 2 Rate"),
-    "a_lfo_2_release": (361, "A LFO 2 Release"),
-    "a_lfo_2_sustain": (360, "A LFO 2 Sustain"),
-    "a_lfo_3_amplitude": (365, "A LFO 3 Amplitude"),
-    "a_lfo_3_attack": (370, "A LFO 3 Attack"),
-    "a_lfo_3_decay": (372, "A LFO 3 Decay"),
-    "a_lfo_3_deform": (366, "A LFO 3 Deform"),
-    "a_lfo_3_hold": (371, "A LFO 3 Hold"),
-    "a_lfo_3_phase": (364, "A LFO 3 Phase"),
-    "a_lfo_3_rate": (363, "A LFO 3 Rate"),
-    "a_lfo_3_release": (374, "A LFO 3 Release"),
-    "a_lfo_3_sustain": (373, "A LFO 3 Sustain"),
-    "a_lfo_4_amplitude": (378, "A LFO 4 Amplitude"),
-    "a_lfo_4_attack": (383, "A LFO 4 Attack"),
-    "a_lfo_4_decay": (385, "A LFO 4 Decay"),
-    "a_lfo_4_deform": (379, "A LFO 4 Deform"),
-    "a_lfo_4_hold": (384, "A LFO 4 Hold"),
-    "a_lfo_4_phase": (377, "A LFO 4 Phase"),
-    "a_lfo_4_rate": (376, "A LFO 4 Rate"),
-    "a_lfo_4_release": (387, "A LFO 4 Release"),
-    "a_lfo_4_sustain": (386, "A LFO 4 Sustain"),
-    "a_lfo_5_amplitude": (391, "A LFO 5 Amplitude"),
-    "a_lfo_5_attack": (396, "A LFO 5 Attack"),
-    "a_lfo_5_decay": (398, "A LFO 5 Decay"),
-    "a_lfo_5_deform": (392, "A LFO 5 Deform"),
-    "a_lfo_5_hold": (397, "A LFO 5 Hold"),
-    "a_lfo_5_phase": (390, "A LFO 5 Phase"),
-    "a_lfo_5_rate": (389, "A LFO 5 Rate"),
-    "a_lfo_5_release": (400, "A LFO 5 Release"),
-    "a_lfo_5_sustain": (399, "A LFO 5 Sustain"),
-    "a_lfo_6_amplitude": (404, "A LFO 6 Amplitude"),
-    "a_lfo_6_attack": (409, "A LFO 6 Attack"),
-    "a_lfo_6_decay": (411, "A LFO 6 Decay"),
-    "a_lfo_6_deform": (405, "A LFO 6 Deform"),
-    "a_lfo_6_hold": (410, "A LFO 6 Hold"),
-    "a_lfo_6_release": (413, "A LFO 6 Release"),
-    "a_lfo_6_sustain": (412, "A LFO 6 Sustain"),
-}
 
 
 class SurgePyParameterId(Protocol):
@@ -241,25 +141,29 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
     signal_duration_seconds: float = Field(
         description="Duration of each rendered audio sample, in seconds."
     )
-    plugin_state_path: str = Field(
+    param_spec: str = Field(
+        description="Registered name of the synth: the spec rows decode with and its plugin."
+    )
+    plugin_state_path: str | None = Field(
+        default=None,
         description=(
-            "Baseline ``.fxp`` patch applied before parameter override; a relative path "
-            "resolves against the working directory of the rendering process."
-        )
+            "Base state applied before parameter override, instead of the synth's own; a "
+            "relative path resolves against the working directory of the rendering process."
+        ),
     )
     synth_version: str = Field(
-        description="SurgePy build the installed extension must report before any render."
-    )
-    param_spec: str = Field(
-        default="surge_simple",
-        description="Registered name of the parameter spec rendered rows are decoded with.",
+        default="",
+        description=(
+            "SurgePy build the installed extension must report, checked besides the build "
+            "the synth's map names; empty skips this check."
+        ),
     )
     backend: Literal["surgepy", "wclap"] = Field(
         default="surgepy",
         description=(
-            "Engine that renders: native SurgePy, or the Surge XT WCLAP hosted by openDAW's "
-            "bridge in a Node process. The WCLAP has no file access, so a patch that needs "
-            "wavetables or other Surge factory content renders wrong there."
+            "Engine that renders: native SurgePy, or the synth's WCLAP module hosted by "
+            "openDAW's bridge in a Node process. The WCLAP has no file access, so a state "
+            "that needs wavetables or other factory content renders wrong there."
         ),
     )
     wclap: WclapConfig = Field(
@@ -285,11 +189,11 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
 
     @model_validator(mode="after")
     def _ranges_must_be_sane(self) -> RenderConfig:
-        """Reject out-of-range numbers and patches that are not ``.fxp``.
+        """Reject out-of-range numbers, an unregistered synth and a velocity that is not its spec's.
 
         :returns: ``self`` unchanged.
-        :raises ValueError: A numeric field is out of range, the patch is not ``.fxp``, or
-            the channel count is not one or two.
+        :raises ValueError: A numeric field is out of range, ``param_spec`` is not registered,
+            the velocity differs from the spec's, or the channel count is not one or two.
         """
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
@@ -299,11 +203,26 @@ class RenderConfig(BaseModel):  # noqa: DOC601, DOC603 — field descriptions li
             raise ValueError("velocity must be in [0, 127]")
         if self.signal_duration_seconds <= 0:
             raise ValueError("signal_duration_seconds must be positive")
-        if not self.plugin_state_path.casefold().endswith(".fxp"):
-            raise ValueError("surgepy requires an .fxp plugin_state_path")
         if self.channels not in (1, _SURGEPY_NATIVE_CHANNELS):
-            raise ValueError("surgepy supports one or two channels")
+            raise ValueError("a render has one or two channels")
+        spec_velocity = resolve_param_spec(self.param_spec).velocity
+        if self.velocity != spec_velocity:
+            raise ValueError(
+                f"velocity {self.velocity} is not the {spec_velocity} that param_spec "
+                f"{self.param_spec!r} fixes"
+            )
         return self
+
+    def state_path(self) -> str:
+        """Return the absolute base state path: the configured one, else the synth's.
+
+        :returns: Absolute path.
+        """
+        configured = (
+            self.plugin_state_path
+            or resolve_synth(self.param_spec).require_plugin(self.param_spec).state_path
+        )
+        return str(Path(configured).expanduser().resolve())
 
 
 def import_surgepy() -> SurgePyModule:
@@ -439,8 +358,20 @@ def _validate_rendered_audio(
     return audio
 
 
+class Renderer(Protocol):
+    """What every render backend offers."""
+
+    def render(  # noqa: D102
+        self,
+        params: Mapping[str, ParameterValue],
+        midi_note: int,
+        velocity: int,
+        note_start_and_end: tuple[float, float],
+    ) -> np.ndarray: ...
+
+
 class SurgePyRenderer:
-    """Render Surge patches through SurgePy.
+    """Render a synth's patches through SurgePy, by the synth's SurgePy map.
 
     Every render builds a fresh engine from the baseline patch.
 
@@ -465,10 +396,19 @@ class SurgePyRenderer:
     def __init__(self, config: RenderConfig) -> None:
         """Check the engine build and bind the render settings.
 
-        :param config: Audio format, patch path and pinned SurgePy version.
+        :param config: Audio format, synth and pinned SurgePy version.
         :raises RuntimeError: If SurgePy is unavailable or its version differs from
             ``config.synth_version``.
+        :raises ValueError: The synth declares no SurgePy map, or the state is not ``.fxp``.
         """
+        plugin = resolve_synth(config.param_spec).require_plugin(config.param_spec)
+        if plugin.surgepy is None:
+            raise ValueError(f"param_spec {config.param_spec!r} declares no SurgePy map")
+        self._map = plugin.surgepy
+        self._display_names = plugin.display_names
+        self.plugin_state_path = config.state_path()
+        if not self.plugin_state_path.casefold().endswith(".fxp"):
+            raise ValueError("SurgePy loads only an .fxp state")
         self._surgepy = import_surgepy()
         actual = self._surgepy.getVersion()
         if config.synth_version and not surgepy_version_matches(actual, config.synth_version):
@@ -478,7 +418,6 @@ class SurgePyRenderer:
         self.sample_rate = config.sample_rate
         self.channels = config.channels
         self.signal_duration_seconds = config.signal_duration_seconds
-        self.plugin_state_path = str(Path(config.plugin_state_path).expanduser().resolve())
         self._parameter_ids: dict[str, SurgePyNamedParam] = {}
 
     def _initialize_synth(self) -> None:
@@ -491,22 +430,21 @@ class SurgePyRenderer:
         if not self.synth.loadPatch(self.plugin_state_path):
             raise RuntimeError(f"SurgePy could not load patch {self.plugin_state_path!r}")
         version = self._surgepy.getVersion()
-        if not surgepy_version_matches(version, SURGEPY_VERSION):
-            raise ValueError(f"SurgePy version {version!r} != map {SURGEPY_VERSION!r}")
+        if not surgepy_version_matches(version, self._map.version):
+            raise ValueError(f"SurgePy version {version!r} != map {self._map.version!r}")
         by_id: dict[int, SurgePyNamedParam] = {}
         for parameter in _iter_surgepy_named_params(self.synth.getPatch()):
             synth_side_id = parameter.getId().getSynthSideId()
             if synth_side_id not in by_id:
                 by_id[synth_side_id] = parameter
-        if len(by_id) != _SURGE_SIMPLE_PATCH_PARAMETER_COUNT:
+        if len(by_id) != self._map.parameter_count:
             raise ValueError(
-                f"SurgePy parameter count {len(by_id)} != map "
-                f"{_SURGE_SIMPLE_PATCH_PARAMETER_COUNT}"
+                f"SurgePy parameter count {len(by_id)} != map {self._map.parameter_count}"
             )
         self._parameter_ids = {}
-        for name, (synth_side_id, display_name) in _SURGE_SIMPLE_PARAMETERS.items():
+        for name, synth_side_id in self._map.synth_side_ids.items():
             parameter = by_id.get(synth_side_id)
-            if parameter is None or parameter.getName() != display_name:
+            if parameter is None or parameter.getName() != self._display_names[name]:
                 raise ValueError(f"stale SurgePy identity for {name!r} at ID {synth_side_id}")
             self._parameter_ids[name] = parameter
 
@@ -774,7 +712,7 @@ def _write_params_csv(
     df.to_csv(path)
 
 
-def make_renderer(config: RenderConfig) -> SurgePyRenderer | WclapRenderer:
+def make_renderer(config: RenderConfig) -> Renderer:
     """Build the renderer ``config.backend`` names.
 
     :param config: Render settings.
@@ -789,7 +727,7 @@ def make_renderer(config: RenderConfig) -> SurgePyRenderer | WclapRenderer:
 
 
 def _write_reference(
-    renderer: SurgePyRenderer | WclapRenderer,
+    renderer: Renderer,
     target_row: np.ndarray,
     target_wav: Path,
     config: RenderConfig,
@@ -841,7 +779,7 @@ def _write_reference(
 
 
 def _render_pair(
-    renderer: SurgePyRenderer | WclapRenderer,
+    renderer: Renderer,
     row_params: np.ndarray,
     target_row: np.ndarray,
     sample_dir: Path,
@@ -957,7 +895,7 @@ def render_prediction_table(
         .to_table(columns=[SOURCE_ROW_FIELD, PRED_PARAMS_RAW_FIELD, TARGET_PARAMS_FIELD])
         .to_pydict()
     )
-    renderer: SurgePyRenderer | WclapRenderer | None = None
+    renderer: Renderer | None = None
     rendered = 0
     for source_row, raw, target in zip(*rows.values(), strict=True):
         sample_dir = output_dir / f"sample_{source_row}"

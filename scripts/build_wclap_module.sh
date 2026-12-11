@@ -4,8 +4,9 @@
 #
 # Usage: scripts/build_wclap_module.sh OPENDAW_CHECKOUT [OUTPUT_DIR]
 #
-# OPENDAW_CHECKOUT is the openDAW fork; the build uses its committed files at
-# OPENDAW_FORK_COMMIT (render_wclap.py).
+# OPENDAW_CHECKOUT is the openDAW fork, tinaudio/webdaw-sound-match. The build uses the
+# sound-match/surge-xt-webclap directory whose git tree id is WCLAP_BUILD_INPUTS_TREE
+# (render_wclap.py): the checkout's history must hold that tree, at any commit.
 #
 # Env: EMSDK (installed emsdk of the pinned version; default ~/emsdk),
 #      WORK  (scratch directory, must not exist; default /tmp/wclap-module-build),
@@ -40,22 +41,21 @@ sha256_of() {
   sha256sum "$1" | cut -d' ' -f1
 }
 
-pinned_sha="$(sed -n 's/^WCLAP_MODULE_SHA256: Final = "\(.*\)"$/\1/p' \
-  "${REPO}/src/synth_setter/render_wclap.py")"
+pinned_sha="$(sed -n 's/^SURGE_XT_WCLAP_SHA256: Final = "\(.*\)"$/\1/p' \
+  "${REPO}/src/synth_setter/synths.py")"
 readonly pinned_sha
-fork_commit="$(sed -n 's/^OPENDAW_FORK_COMMIT: Final = "\(.*\)"$/\1/p' \
+inputs_tree="$(sed -n 's/^WCLAP_BUILD_INPUTS_TREE: Final = "\(.*\)"$/\1/p' \
   "${REPO}/src/synth_setter/render_wclap.py")"
-readonly fork_commit
-[[ -n "${pinned_sha}" && -n "${fork_commit}" ]] || refuse "could not read the pins"
+readonly inputs_tree
+[[ -n "${pinned_sha}" && -n "${inputs_tree}" ]] || refuse "could not read the pins"
 
-git -C "${OPENDAW}" cat-file -e "${fork_commit}^{commit}" 2> /dev/null \
-  || refuse "${OPENDAW} does not have commit ${fork_commit}"
-[[ -z "$(git -C "${OPENDAW}" status --porcelain -- "${INPUTS}")" ]] \
-  || refuse "${OPENDAW}/${INPUTS} has uncommitted changes"
+git -C "${OPENDAW}" cat-file -e "${inputs_tree}^{tree}" 2> /dev/null \
+  || refuse "${OPENDAW} does not have the ${INPUTS} tree ${inputs_tree}"
 [[ ! -e "${WORK_DIR}" ]] || refuse "${WORK_DIR} exists: the build needs a clean scratch directory"
 
 mkdir -p "${WORK_DIR}/inputs" "${OUTPUT}"
-git -C "${OPENDAW}" archive "${fork_commit}" "${INPUTS}" | tar -x -C "${WORK_DIR}/inputs"
+git -C "${OPENDAW}" archive --prefix="${INPUTS}/" "${inputs_tree}" \
+  | tar -x -C "${WORK_DIR}/inputs"
 readonly BUILD_SH="${WORK_DIR}/inputs/${INPUTS}/build.sh"
 
 emsdk_wanted="$(sed -n 's/^EMSDK_VERSION=\([0-9.]*\).*/\1/p' "${BUILD_SH}")"
@@ -95,7 +95,7 @@ cp -R "${WORK_DIR}/${BUILT}/LICENSE" "${WORK_DIR}/${BUILT}/NOTICES.md" \
   echo "built:             $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "build path:        ${WORK_DIR}/build (embedded in the module)"
   echo "emsdk:             ${emsdk_found}"
-  echo "build inputs:      ${INPUTS} of the openDAW fork at ${fork_commit}"
+  echo "build inputs:      ${INPUTS} of the openDAW fork, git tree ${inputs_tree}"
   echo "source pins (from its build.sh):"
   sed -n 's/^\([A-Z_]*_\(COMMIT\|TAG\|TGZ\)\)=\(.*\)$/  \1=\3/p' "${BUILD_SH}"
   echo "built by:          scripts/build_wclap_module.sh at $(git -C "${REPO}" rev-parse HEAD)"

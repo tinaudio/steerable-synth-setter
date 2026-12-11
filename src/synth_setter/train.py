@@ -2,7 +2,7 @@
 
 Typical usage::
 
-    synth-setter-train experiment=sketch_mel datamodule.dataset_root=/data/surge-simple-2m
+    synth-setter-train experiment=sketch_mel datamodule.dataset_root=/data/dataset
 """
 
 import logging

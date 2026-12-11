@@ -1,4 +1,4 @@
-"""Parameter definitions, encoding, and the Surge "simple" parameter spec.
+"""Parameter definitions, encoding, and the CLAP events of an encoded row.
 
 Synth values are renderer-native, encoded values use ``[0, 1]``, model outputs ``[-1, 1]``.
 """
@@ -494,18 +494,21 @@ class EventModule(torch.nn.Module):
     def __init__(self, spec: "ParamSpec", clap_ids: list[int], velocity: int) -> None:
         """Bake the spec's ranges, ids and constants into buffers.
 
-        :param spec: Spec of continuous one-column synth parameters, then ``pitch`` and
-            ``note_start_and_end``.
+        :param spec: Spec of continuous one-column synth parameters, and a note group of one
+            discrete pitch and one note window, in either order.
         :param clap_ids: CLAP parameter id of each synth parameter, in spec order.
         :param velocity: MIDI velocity of the note on, 0 to 127.
+        :raises ValueError: The note group is not one pitch and one window.
         """
         super().__init__()
         spans = {parameter.name: span for parameter, span in spec.encoded_slices()}
         synth: list[ContinuousParameter] = spec.synth_params  # pyright: ignore[reportAssignmentType]
         count = len(synth)
-        pitch, window = spec.note_params
-        assert isinstance(pitch, DiscreteLiteralParameter)
-        assert isinstance(window, NoteDurationParameter)
+        pitches = [p for p in spec.note_params if isinstance(p, DiscreteLiteralParameter)]
+        windows = [p for p in spec.note_params if isinstance(p, NoteDurationParameter)]
+        if (len(pitches), len(windows), len(spec.note_params)) != (1, 1, 2):
+            raise ValueError("the event module needs one discrete pitch and one note window")
+        (pitch,), (window,) = pitches, windows
         self._synth_columns = count
         self._pitch_column = spans[pitch.name].start
         self._note_columns = (spans[window.name].start, spans[window.name].stop)
@@ -603,12 +606,15 @@ class ParamSpec:
        Parameters written to the synth, in encoding order.
     .. attribute :: note_params
        Parameters describing the MIDI note, encoded after the synth parameters.
+    .. attribute :: velocity
+       MIDI velocity every note of the spec is played at.
     .. attribute :: event_module
        Module mapping a model row to CLAP events; ``None`` for a spec without CLAP ids.
     """
 
     synth_params: list[Parameter]
     note_params: list[Parameter]
+    velocity: int
     event_module: EventModule | None
 
     def __init__(
@@ -629,6 +635,7 @@ class ParamSpec:
         """
         self.synth_params = synth_params
         self.note_params = note_params
+        self.velocity = velocity
         self.event_module = None
         if clap_ids is not None:
             ids = [clap_ids[parameter.name] for parameter in synth_params]
@@ -781,224 +788,6 @@ def decode_model_output(
     :returns: Renderer-native synth and note value mappings.
     """
     return spec.decode(spec.model_to_encoded(row))
-
-
-# CLAP id of each synth parameter, as the Surge XT WCLAP reports it for the baseline patch.
-SURGE_SIMPLE_CLAP_IDS: dict[str, int] = {
-    "a_amp_eg_attack": 2005836581,
-    "a_amp_eg_decay": 3946337085,
-    "a_amp_eg_release": 3817344714,
-    "a_amp_eg_sustain": 874858726,
-    "a_filter_1_cutoff": 4092842705,
-    "a_filter_1_feg_mod_amount": 4143694297,
-    "a_filter_1_resonance": 8095466,
-    "a_filter_2_cutoff": 1540685744,
-    "a_filter_2_feg_mod_amount": 1591537336,
-    "a_filter_2_resonance": 2506111403,
-    "a_filter_eg_attack": 3748646916,
-    "a_filter_eg_decay": 538873470,
-    "a_filter_eg_release": 2009890251,
-    "a_filter_eg_sustain": 3362371559,
-    "a_highpass": 3160484876,
-    "a_noise_volume": 3102230465,
-    "a_osc_1_pitch": 2791424113,
-    "a_osc_1_sawtooth": 627352114,
-    "a_osc_1_width": 627352117,
-    "a_osc_1_sync": 627352118,
-    "a_osc_1_volume": 371918427,
-    "a_osc_1_pulse": 627352115,
-    "a_osc_1_triangle": 627352116,
-    "a_osc_2_pitch": 3678927794,
-    "a_osc_2_sawtooth": 2370162449,
-    "a_osc_2_width": 2370162452,
-    "a_osc_2_sync": 2370162453,
-    "a_osc_2_volume": 371918428,
-    "a_osc_2_pulse": 2370162450,
-    "a_osc_2_triangle": 2370162451,
-    "a_osc_3_pitch": 271464179,
-    "a_osc_3_sawtooth": 4112972784,
-    "a_osc_3_width": 4112972787,
-    "a_osc_3_sync": 4112972788,
-    "a_osc_3_volume": 371918429,
-    "a_osc_3_pulse": 4112972785,
-    "a_osc_3_triangle": 4112972786,
-    "a_lfo_1_amplitude": 2456464138,
-    "a_lfo_1_attack": 1908656014,
-    "a_lfo_1_decay": 3943202228,
-    "a_lfo_1_deform": 1980287499,
-    "a_lfo_1_hold": 1235707781,
-    "a_lfo_1_phase": 3954372469,
-    "a_lfo_1_rate": 1235992486,
-    "a_lfo_1_release": 804747137,
-    "a_lfo_1_sustain": 2157228445,
-    "a_lfo_2_amplitude": 659512779,
-    "a_lfo_2_attack": 3651466349,
-    "a_lfo_2_decay": 535738613,
-    "a_lfo_2_deform": 3723097834,
-    "a_lfo_2_hold": 1264336932,
-    "a_lfo_2_phase": 546908854,
-    "a_lfo_2_rate": 1264621637,
-    "a_lfo_2_release": 3292259970,
-    "a_lfo_2_sustain": 349773982,
-    "a_lfo_3_amplitude": 3157528716,
-    "a_lfo_3_attack": 1099309388,
-    "a_lfo_3_decay": 1423242294,
-    "a_lfo_3_deform": 1170940873,
-    "a_lfo_3_hold": 1292966083,
-    "a_lfo_3_phase": 1434412535,
-    "a_lfo_3_rate": 1293250788,
-    "a_lfo_3_release": 1484805507,
-    "a_lfo_3_sustain": 2837286815,
-    "a_lfo_4_amplitude": 1360577357,
-    "a_lfo_4_attack": 2842119723,
-    "a_lfo_4_decay": 2310745975,
-    "a_lfo_4_deform": 2913751208,
-    "a_lfo_4_hold": 1321595234,
-    "a_lfo_4_phase": 2321916216,
-    "a_lfo_4_rate": 1321879939,
-    "a_lfo_4_release": 3972318340,
-    "a_lfo_4_sustain": 1029832352,
-    "a_lfo_5_amplitude": 3858593294,
-    "a_lfo_5_attack": 289962762,
-    "a_lfo_5_decay": 3198249656,
-    "a_lfo_5_deform": 361594247,
-    "a_lfo_5_hold": 1350224385,
-    "a_lfo_5_phase": 3209419897,
-    "a_lfo_5_rate": 1350509090,
-    "a_lfo_5_release": 2164863877,
-    "a_lfo_5_sustain": 3517345185,
-    "a_lfo_6_amplitude": 2061641935,
-    "a_lfo_6_attack": 2032773097,
-    "a_lfo_6_decay": 4085753337,
-    "a_lfo_6_deform": 2104404582,
-    "a_lfo_6_hold": 1378853536,
-    "a_lfo_6_release": 357409414,
-    "a_lfo_6_sustain": 1709890722,
-}
-
-SURGE_SIMPLE_PARAM_SPEC = ParamSpec(
-    [
-        ContinuousParameter(name="a_amp_eg_attack", min=0.0, max=0.77),  # max around 4s
-        ContinuousParameter(name="a_amp_eg_decay", min=0.0, max=0.77),  # max around 4s
-        ContinuousParameter(name="a_amp_eg_release", min=0.0, max=0.77),  # max around 4s
-        ContinuousParameter(name="a_amp_eg_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_1_cutoff", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_1_feg_mod_amount", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_1_resonance", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_2_cutoff", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_2_feg_mod_amount", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_2_resonance", min=0.0, max=1.0),
-        ContinuousParameter(name="a_filter_eg_attack", min=0.0, max=0.77),  # max around 4s
-        ContinuousParameter(name="a_filter_eg_decay", min=0.0, max=0.77),  # max around 4s
-        ContinuousParameter(name="a_filter_eg_release", min=0.0, max=0.77),  # max around 4s
-        ContinuousParameter(name="a_filter_eg_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_highpass", min=0.0, max=1.0, constant_val_p=0.5),
-        ContinuousParameter(name="a_noise_volume", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(
-            name="a_osc_1_pitch", min=0.0, max=1.0, constant_val_p=0.5, constant_val=0.5
-        ),
-        ContinuousParameter(name="a_osc_1_sawtooth", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_1_width", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_1_sync", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_1_volume", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_1_pulse", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_1_triangle", min=0.0, max=1.0),
-        ContinuousParameter(
-            name="a_osc_2_pitch", min=0.0, max=1.0, constant_val_p=0.5, constant_val=0.5
-        ),
-        ContinuousParameter(name="a_osc_2_sawtooth", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_2_width", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_2_sync", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_2_volume", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_2_pulse", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_2_triangle", min=0.0, max=1.0),
-        ContinuousParameter(
-            name="a_osc_3_pitch", min=0.0, max=1.0, constant_val_p=0.5, constant_val=0.5
-        ),
-        ContinuousParameter(name="a_osc_3_sawtooth", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_3_width", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_3_sync", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_3_volume", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_3_pulse", min=0.0, max=1.0),
-        ContinuousParameter(name="a_osc_3_triangle", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_1_amplitude", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(name="a_lfo_1_attack", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_1_decay", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_1_deform", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_1_hold", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_1_phase", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_1_rate", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_1_release", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_1_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_2_amplitude", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(name="a_lfo_2_attack", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_2_decay", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_2_deform", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_2_hold", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_2_phase", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_2_rate", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_2_release", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_2_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_3_amplitude", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(name="a_lfo_3_attack", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_3_decay", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_3_deform", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_3_hold", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_3_phase", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_3_rate", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_3_release", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_3_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_4_amplitude", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(name="a_lfo_4_attack", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_4_decay", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_4_deform", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_4_hold", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_4_phase", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_4_rate", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_4_release", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_4_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_5_amplitude", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(name="a_lfo_5_attack", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_5_decay", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_5_deform", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_5_hold", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_5_phase", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_5_rate", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_5_release", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_5_sustain", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_6_amplitude", min=0.0, max=1.0, constant_val_p=0.67),
-        ContinuousParameter(name="a_lfo_6_attack", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_6_decay", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_6_deform", min=0.0, max=1.0),
-        ContinuousParameter(name="a_lfo_6_hold", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_6_release", min=0.0, max=0.77),
-        ContinuousParameter(name="a_lfo_6_sustain", min=0.0, max=1.0),
-    ],
-    [
-        DiscreteLiteralParameter(
-            name="pitch",
-            min=48,
-            max=72,
-        ),
-        NoteDurationParameter(name="note_start_and_end", max_note_duration_seconds=4.0),
-    ],
-    clap_ids=SURGE_SIMPLE_CLAP_IDS,
-    velocity=100,
-)
-
-PARAM_SPECS: dict[str, ParamSpec] = {"surge_simple": SURGE_SIMPLE_PARAM_SPEC}
-
-
-def resolve_param_spec(name: str) -> ParamSpec:
-    """Look up a parameter spec by name.
-
-    :param name: Key of :data:`PARAM_SPECS`.
-    :returns: The registered spec.
-    :raises ValueError: No spec is registered under ``name``.
-    """
-    if name not in PARAM_SPECS:
-        raise ValueError(f"unknown param_spec {name!r}; registered: {sorted(PARAM_SPECS)}")
-    return PARAM_SPECS[name]
 
 
 def export_events_onnx(spec: ParamSpec, path: Path) -> None:

@@ -12,8 +12,6 @@ import torch
 
 from synth_setter.params import (
     EVENT_FIELDS,
-    SURGE_SIMPLE_CLAP_IDS,
-    SURGE_SIMPLE_PARAM_SPEC,
     EventModule,
     EventTensors,
     decode_model_output,
@@ -28,12 +26,14 @@ from synth_setter.render_wclap import (
     spec_event_tensors,
     verify_clap_ids,
 )
+from synth_setter.synths import SURGE_SIMPLE_CLAP_IDS, SURGE_SIMPLE_PARAM_SPEC, SYNTHS
 from tests.conftest import REPO_ROOT
 
 _CLAP_ABI = REPO_ROOT / "third_party/opendaw/src/packages/studio/core-wasm/src/wclap/clap-abi.ts"
 _ABI_NAMESPACES = {"header": "EventHeader", "param_value": "ParamValueEvent", "note": "NoteEvent"}
 _SAMPLE_RATE, _FRAMES = 44100, 176_400
 _WIDTH = SURGE_SIMPLE_PARAM_SPEC.encoded_width
+_PLUGIN = SYNTHS["surge_simple"].require_plugin("surge_simple")
 
 
 def _module() -> EventModule:
@@ -84,8 +84,8 @@ def test_event_field_table_matches_the_vendored_clap_abi() -> None:
 
 
 def test_clap_ids_in_the_spec_are_the_ones_the_recorded_plugin_reports() -> None:
-    assert resolve_clap_ids(_reported()) == SURGE_SIMPLE_CLAP_IDS
-    verify_clap_ids(_reported(), SURGE_SIMPLE_PARAM_SPEC)
+    assert resolve_clap_ids(_reported(), _PLUGIN.display_names) == SURGE_SIMPLE_CLAP_IDS
+    verify_clap_ids(_reported(), SURGE_SIMPLE_PARAM_SPEC, _PLUGIN.display_names)
 
 
 @pytest.mark.parametrize("copies", [0, 2])
@@ -95,7 +95,7 @@ def test_an_id_the_plugin_reports_zero_or_two_times_fails_verification(copies: i
     others = [entry for entry in _reported() if entry["id"] != cutoff_id]
 
     with pytest.raises(ValueError, match="drifted apart"):
-        verify_clap_ids(others + cutoff * copies, SURGE_SIMPLE_PARAM_SPEC)
+        verify_clap_ids(others + cutoff * copies, SURGE_SIMPLE_PARAM_SPEC, _PLUGIN.display_names)
 
 
 def test_event_module_decodes_a_row_exactly_as_the_numpy_decode_does() -> None:

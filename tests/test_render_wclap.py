@@ -12,23 +12,21 @@ import numpy as np
 import pytest
 import torch
 
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
 from synth_setter.render import (
     RenderConfig,
     make_renderer,
     render_prediction_dir,
 )
 from synth_setter.render_wclap import (
-    WCLAP_MODULE_SHA256,
     WclapRenderer,
     encode_frame,
     read_frame,
 )
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC, SURGE_XT_WCLAP_SHA256
 from tests.conftest import NODE, REPO_ROOT, WCLAP_MODULE
 
 _SAMPLE_RATE = 44100
 _NOTE = (60, 100, (0.0, 3.0))
-_PRESET = REPO_ROOT / "presets" / "surge-simple.fxp"
 # The `[id, name]` pairs the golden module reports after the baseline patch.
 _RECORDED_HELLO = REPO_ROOT / "tests" / "data" / "wclap_hello_params.json"
 # The baseline patch, note 60 for 3 s of 4 s, seed 0: float32 bytes, left channel then right.
@@ -62,8 +60,7 @@ def _config(
             "channels": 2,
             "velocity": 100,
             "signal_duration_seconds": 4.0,
-            "plugin_state_path": str(_PRESET),
-            "synth_version": "1.3.master.f7b97c68",
+            "param_spec": "surge_simple",
             "backend": backend,
             "wclap": {"module_path": module_path, "node_path": node_path, "seed": seed},
         }
@@ -141,7 +138,7 @@ def test_module_other_than_the_golden_one_is_refused_before_any_render(tmp_path:
     module.write_bytes(b"\0asm another build")
 
     # The digest is checked before a host starts, so any executable stands in for Node.
-    with pytest.raises(ValueError, match=WCLAP_MODULE_SHA256):
+    with pytest.raises(ValueError, match=SURGE_XT_WCLAP_SHA256):
         make_renderer(_config(module_path=str(module), node_path=sys.executable))
 
 

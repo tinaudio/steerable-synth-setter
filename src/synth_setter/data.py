@@ -3,7 +3,7 @@
 ``<dataset_root>`` holds ``{train,val,test}.lance`` and ``stats.npz`` (mel ``mean`` and
 ``std``). Stored columns:
 
-- ``param_array``  ``(92,)`` synth parameters in ``[0, 1]``
+- ``param_array``  ``(P,)`` synth parameters in ``[0, 1]``, ``P`` the spec's encoded width
 - ``mel_spec``     ``(2, 128, 401)`` log-mel spectrogram
 - ``sketch``       struct of ``loudness (32,)``, ``centroid (32,)``, ``pitch (384, 32)``
 - ``audio``        ``(2, 176400)`` waveform, read only for prediction
@@ -11,8 +11,8 @@
 A model batch is a dict::
 
     mel          (B, 2, 128, 401)  standardised with stats.npz
-    params       (B, 92)           rescaled to [-1, 1]
-    noise        (B, 92)           the flow's x0, drawn here, not in the model
+    params       (B, P)            rescaled to [-1, 1]
+    noise        (B, P)            the flow's x0, drawn here, not in the model
     sketch_ctrl  (B, 386 | 514, 32) or None
     audio        (B, 2, 176400) or None
 

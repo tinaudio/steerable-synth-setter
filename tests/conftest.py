@@ -18,8 +18,6 @@ from tests.fixture import write_dataset
 
 PATHS = ("baseline", "sketch", "sketch_mel")
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# The config names the preset relative to the repo root.
-PRESET_OVERRIDE = f"render.plugin_state_path={REPO_ROOT / 'presets' / 'surge-simple.fxp'}"
 # The wclap tests need module.wasm (`make wclap-module`), the bridge (`make wclap-bridge`), Node.
 WCLAP_MODULE = os.environ.get(
     "SYNTH_SETTER_WCLAP_MODULE", str(REPO_ROOT / "wclap" / "module.wasm")

@@ -6,7 +6,7 @@ the step count as a graph input. ``events.onnx`` is the parameter spec's event m
 
 Typical usage::
 
-    synth-setter-export /runs/sketch/checkpoints/last.ckpt /data/surge-simple/stats.npz \\
+    synth-setter-export /runs/sketch/checkpoints/last.ckpt /data/dataset/stats.npz \\
         bundle-euler --solver euler
 """
 
@@ -38,14 +38,14 @@ from synth_setter.model import (
     fixed_sketch_noise,
 )
 from synth_setter.networks import JointSketchDiT
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC, export_events_onnx
-from synth_setter.render_wclap import SURGE_XT_CLAP_ID
+from synth_setter.params import export_events_onnx
 from synth_setter.sketch import (
     MEL_SKETCH_GROUP,
     SKETCH_PITCH_BINS,
     SketchControlSpec,
 )
 from synth_setter.sketch_adherence import DEFAULT_PESTO_CHECKPOINT, mel_hop_length, mel_n_fft
+from synth_setter.synths import resolve_synth
 from synth_setter.utils import local_file
 
 log = logging.getLogger(__name__)
@@ -53,10 +53,6 @@ log = logging.getLogger(__name__)
 SCHEMA_VERSION: Final = "2.0"
 SAMPLE_RATE: Final = 44_100
 SAMPLES: Final = 176_400
-SURGE_XT_CLAP_VERSION: Final = "1.3.4"
-# A .fxp is a 60-byte header, then the chunk the plugin loads as CLAP state.
-FXP_HEADER_BYTES: Final = 60
-BASE_PATCH: Final = Path(__file__).resolve().parents[2] / "presets" / "surge-simple.fxp"
 
 _OPSET: Final = 18
 _MEL_FRAMES: Final = SAMPLES // mel_hop_length(SAMPLE_RATE) + 1
@@ -625,6 +621,8 @@ def export_bundle(
 ) -> dict[str, object]:
     """Write ``solve.onnx``, ``events.onnx``, ``state.bin`` and ``manifest.json``.
 
+    Events, state and plugin are those of the synth the checkpoint records.
+
     :param ckpt_path: Checkpoint, named as ``ckpt_path`` is everywhere else.
     :param stats_path: ``stats.npz`` of the checkpoint's training dataset, named as a checkpoint is.
     :param output_dir: Bundle directory; must not exist.
@@ -632,10 +630,8 @@ def export_bundle(
     :param device: Torch device the model is loaded and traced on; ``auto`` prefers CUDA.
     :param joint_drop: What the ``keep_*`` inputs of a joint-sketch checkpoint do at 0.
     :returns: The manifest written.
-    :raises ValueError: The parameter spec carries no event module.
+    :raises ValueError: The checkpoint's synth declares no plugin or no CLAP ids.
     """
-    if SURGE_SIMPLE_PARAM_SPEC.event_module is None:
-        raise ValueError("parameter spec has no CLAP ids")
     target = torch.device(
         ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     )
@@ -643,6 +639,11 @@ def export_bundle(
     model = VSTFlowMatchingModule.load_from_checkpoint(
         ckpt_path, map_location=target, weights_only=False
     ).eval()
+    name = model.hparams["param_spec"]
+    synth = resolve_synth(name)
+    plugin = synth.require_plugin(name)
+    if synth.spec.event_module is None:
+        raise ValueError(f"param_spec {name!r} has no CLAP ids")
     with np.load(local_file(stats_path)) as stats:
         solve = Solve(model, stats["mean"], stats["std"], method, joint_drop).to(target).eval()
     output_dir.mkdir(parents=True)
@@ -664,8 +665,10 @@ def export_bundle(
     finally:
         torch.backends.mha.set_fastpath_enabled(fastpath)
     _strip_node_metadata(output_dir / "solve.onnx")
-    export_events_onnx(SURGE_SIMPLE_PARAM_SPEC, output_dir / "events.onnx")
-    (output_dir / "state.bin").write_bytes(BASE_PATCH.read_bytes()[FXP_HEADER_BYTES:])
+    export_events_onnx(synth.spec, output_dir / "events.onnx")
+    (output_dir / "state.bin").write_bytes(
+        plugin.state_path.read_bytes()[plugin.state_header_bytes :]
+    )
 
     inputs: list[dict[str, object]] = []
     for row in solve.inputs:
@@ -682,7 +685,7 @@ def export_bundle(
             {**_entry(output_dir / "events.onnx"), "device": "cpu"},
         ],
         "state": _entry(output_dir / "state.bin"),
-        "plugin": {"id": SURGE_XT_CLAP_ID, "versions": [SURGE_XT_CLAP_VERSION]},
+        "plugin": {"id": plugin.clap_id, "versions": list(plugin.versions)},
         "inputs": inputs,
     }
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

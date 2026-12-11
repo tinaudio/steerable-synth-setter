@@ -10,8 +10,8 @@ defaults:
 dataset_root: ???
 # train | val | test
 split: test
-# Parameter spec the checkpoint was trained with.
-param_spec: surge_simple
+# null inherits the checkpoint's; a name must be the checkpoint's.
+param_spec: null
 # Source Lance version; null reads the latest.
 source_version: null
 # Checkpoint: a local path or hf://<repo_id>[@<revision>]/<file>.

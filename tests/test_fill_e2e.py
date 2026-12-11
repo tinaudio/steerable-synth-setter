@@ -15,7 +15,7 @@ from lightning import Callback, LightningModule, Trainer
 
 from synth_setter import fill as fill_module
 from synth_setter.fill import FillConfig, fill, make_spectrogram, split_lock
-from synth_setter.params import SURGE_SIMPLE_PARAM_SPEC
+from synth_setter.synths import SURGE_SIMPLE_PARAM_SPEC
 
 SAMPLE_RATE = 44_100
 SHARD_ROWS = 16

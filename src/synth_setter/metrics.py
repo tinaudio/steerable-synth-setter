@@ -34,6 +34,15 @@ def _scalar_midi_pitch_field(
     return pitch_fields[0] if len(pitch_fields) == 1 else None
 
 
+def has_midi_pitch(param_spec: "ParamSpec") -> bool:
+    """Return whether a spec has the one discrete ``pitch`` the pitch residuals read.
+
+    :param param_spec: Spec to inspect.
+    :returns: Whether :func:`midi_pitch_residuals` accepts the spec.
+    """
+    return _scalar_midi_pitch_field(param_spec) is not None
+
+
 def midi_pitch_residuals(
     predicted: torch.Tensor,
     target: torch.Tensor,

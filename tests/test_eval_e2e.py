@@ -8,7 +8,7 @@ import pytest
 from hydra.errors import InstantiationException
 
 from synth_setter.eval import evaluate
-from tests.conftest import PATHS, PRESET_OVERRIDE, WCLAP_OVERRIDES, compose_cfg
+from tests.conftest import PATHS, WCLAP_OVERRIDES, compose_cfg
 
 
 def _eval_cfg(path: str, run_dir: Path, dataset_root: Path, output_dir: Path, *overrides: str):
@@ -115,7 +115,6 @@ def test_predict_mode_renders_and_scores_audio(
         "mode=predict",
         "evaluation.render_vst=true",
         "evaluation.compute_metrics=true",
-        PRESET_OVERRIDE,
         *backend_overrides,
     )
 
