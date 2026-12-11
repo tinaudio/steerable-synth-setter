@@ -36,21 +36,54 @@ stats.npz                            # mel `mean` and `std`
 | `param_array` | `(92,)`         | parameters in `[0, 1]`                               |
 | `mel_spec`    | `(2, 128, 401)` | log-mel spectrogram                                  |
 | `sketch`      | struct          | `loudness (32,)`, `centroid (32,)`, `pitch (384, 32)` |
-| `audio`       | `(2, 176400)`   | read only by `mode=predict`                          |
+| `audio`       | `(2, 176400)`   | read only by `mode=predict`, from the test split     |
 
 `SYNTH_SETTER_DATASET_ROOT=/path/to/dataset uv run pytest tests/test_real_dataset.py`
 checks a real dataset against this layout.
 
+## Generate
+
+`synth-setter-generate` makes a dataset from nothing: it samples parameter rows, renders each
+with SurgePy, derives `mel_spec` and `sketch`, and commits whole shards. It resumes where it
+stopped, with any number of workers.
+
+```bash
+synth-setter-generate out=/path/to/dataset
+synth-setter-generate out=/path/to/small train_rows=20000 val_rows=2000 test_rows=1000 \
+    stats_rows=10000 num_workers=8
+```
+
+Options are in `src/synth_setter/configs/generate.yaml`; the defaults are 2,000,000 / 40,000 /
+10,000 rows of `surge_simple` from seeds 42 / 43 / 44.
+
+- Row `i` of a split is the first draw of `(split seed, i, attempt)` whose render is finite,
+  within `[-1, 1]` and at least `min_loudness` LUFS. The accepted draw is stored in `attempt`.
+  SurgePy renders are not bit-reproducible, so a draw whose loudness is at the gate can go either
+  way: two runs of one seed differ in about 1.5% of their rows, each by its accepted attempt.
+  Every other row has the same parameters in every run.
+- Validation and test are written first, then train. `audio` is stored as float16 for the test
+  split only, the one `mode=predict` reads; `store_audio=all` or `none` changes that.
+- `stats.npz` is the mel mean and standard deviation of the first `stats_rows` train rows,
+  written once when they are committed and not changed as the split grows.
+- `generate.json` records the settings that decide the rows; a root is refused under others.
+
 ## Fill
 
 `synth-setter-fill` derives `mel_spec` and `sketch` from a dataset holding only
-`param_array` and `audio`, into a new root. It resumes where it stopped.
+`param_array` and `audio`, into a new root, with the code `synth-setter-generate` derives and
+commits with. It resumes where it stopped and copies the source's `stats.npz`.
 
 ```bash
 synth-setter-fill --source /path/to/audio-only --out /path/to/dataset
 ```
 
-To train while the train split is still filling:
+The derived `mel_spec` and `sketch.pitch` are close to the existing datasets' columns, not
+identical.
+
+## Live training
+
+A run can train on a train split that `synth-setter-generate` or `synth-setter-fill` is still
+writing:
 
 ```bash
 synth-setter-train experiment=sketch datamodule.dataset_root=/path/to/dataset \
@@ -58,10 +91,10 @@ synth-setter-train experiment=sketch datamodule.dataset_root=/path/to/dataset \
     +trainer.reload_dataloaders_every_n_epochs=1
 ```
 
-An epoch refuses to start on fewer than `datamodule.live_train_min_rows` rows.
-
-The derived `mel_spec` and `sketch.pitch` are close to the existing datasets' columns, not
-identical.
+Each epoch reads the shards committed when it starts and records its row count in
+`<run dir>/live_train_epochs.jsonl`. An epoch refuses to start on fewer than
+`datamodule.live_train_min_rows` rows; with a generated dataset keep that at or above
+`stats_rows`, so `stats.npz` exists when the run starts.
 
 ## Train
 

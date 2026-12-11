@@ -1,0 +1,51 @@
+# @package _global_
+
+defaults:
+  - _self_
+  - override hydra/job_logging: stdout
+
+# Sample parameter rows, render them and write a dataset a run can train on.
+
+# Dataset root to create or resume: <split>.lance, stats.npz and generate.json.
+out: ???
+# Split seeds are seed (train), seed + 1 (val) and seed + 2 (test).
+seed: 42
+train_rows: 2_000_000
+val_rows: 40_000
+test_rows: 10_000
+# Rows per committed fragment: the unit of work and of resuming.
+shard_rows: 2_500
+
+# A draw is replaced by the row's next one while its render is quieter (integrated
+# loudness, LUFS), clips or is not finite.
+min_loudness: -55.0
+max_attempts: 100
+
+# Splits that also store the rendered audio, as float16: none | test | all.
+# Only mode=predict reads audio, and only from the test split.
+store_audio: test
+# stats.npz is the mel mean and std of the first stats_rows train rows (rounded up to whole
+# shards), written once. Keep it at or below the live_train_min_rows of a live run.
+stats_rows: 200_000
+
+batch_size: 16
+# Rendering processes, one core each; 0 renders in the generator process.
+num_workers: 16
+# Where the generator process derives mel_spec and sketch.
+device: cuda
+
+render:
+  param_spec: surge_simple
+  backend: surgepy
+  # null: the synth's own base state.
+  plugin_state_path: null
+  sample_rate: 44100
+  channels: 2
+  signal_duration_seconds: 4.0
+  velocity: 100
+
+hydra:
+  # No run directory, no log file.
+  output_subdir: null
+  run:
+    dir: .

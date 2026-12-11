@@ -50,6 +50,7 @@ dependencies = [
   "rich",
   "wandb",
   "huggingface-hub>=2.7.0",
+  "pyloudnorm",
 ]
 
 [project.optional-dependencies]
@@ -76,6 +77,7 @@ export = [
 synth-setter-train = "synth_setter.train:main"
 synth-setter-eval = "synth_setter.eval:main"
 synth-setter-fill = "synth_setter.fill:main"
+synth-setter-generate = "synth_setter.generate:main"
 synth-setter-predict = "synth_setter.predict:main"
 synth-setter-export = "synth_setter.export:main"
 

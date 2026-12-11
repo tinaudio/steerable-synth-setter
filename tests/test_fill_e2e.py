@@ -114,7 +114,10 @@ def test_fill_second_filler_on_a_locked_split_is_refused(tmp_path: Path) -> None
     cfg = _config(source, tmp_path / "out", "train")
     cfg.out.mkdir()
 
-    with split_lock(cfg.out, "train"), pytest.raises(RuntimeError, match="another filler"):
+    with (
+        split_lock(cfg.out, "train"),
+        pytest.raises(RuntimeError, match="another run is writing train"),
+    ):
         fill(cfg)
 
 
